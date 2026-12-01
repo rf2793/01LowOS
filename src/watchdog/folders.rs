@@ -123,11 +123,17 @@ pub fn discover_game_folders() -> Vec<PathBuf> {
                 Ok(Some(RegValue::String(s))) => s,
                 _ => String::new(),
             };
-            if disp.eq_ignore_ascii_case("Battle.net") || disp.eq_ignore_ascii_case("Riot Client") {
+            let disp_low = disp.to_ascii_lowercase();
+            if disp_low == "battle.net" || disp_low == "riot client" || disp_low.contains("vanguard")
+            {
                 continue;
             }
             if let Ok(Some(RegValue::String(loc))) = read_value(RegHive::Hklm, &k, "InstallLocation")
             {
+                let loc_low = loc.to_ascii_lowercase();
+                if loc_low.contains("riot vanguard") || loc_low.contains("riot client") {
+                    continue;
+                }
                 normalize_existing_dir(PathBuf::from(loc), &mut dirs);
             }
         }

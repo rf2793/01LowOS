@@ -105,6 +105,33 @@ pub const NEVER_TOUCH: &[&str] = &[
     "voicemeeter8x64",
     "obs64",
     "obs32",
+    "Blitz",
+    "game-shim",
+    "PinManager",
+    "safe_x64_injector",
+    "safe_x64_injector_ui",
+    "safe_x86_injector",
+    "safe_x86_injector_ui",
+    "blitz-csgo-external",
+    "blitz_deadlock",
+    "aero-cs2-launcher",
+    "Overwolf",
+    "OverwolfBrowser",
+    "OverwolfHelper",
+    "OverwolfHelper64",
+    "Porofessor",
+    "Outplayed",
+    "Mobalytics",
+    "u.gg",
+    "OP.GG",
+    "Medal",
+    "MedalEncoder",
+    "RTSS",
+    "RTSSHooksLoader",
+    "RTSSHooksLoader64",
+    "MSIAfterburner",
+    "PresentMon",
+    "CapFrameX",
     "EAAntiCheat.GameService",
     "EAAntiCheat.GameServiceLauncher",
     "EasyAntiCheat",
@@ -112,6 +139,7 @@ pub const NEVER_TOUCH: &[&str] = &[
     "BEService",
     "BEService_x64",
     "vgc",
+    "vgm",
     "vgtray",
     "FACEITService",
     "FACEIT",
@@ -1111,6 +1139,11 @@ mod tests {
         assert_eq!(classify_process("System"), ProcRole::NeverTouch);
         assert_eq!(classify_process("Spotify"), ProcRole::NeverTouch);
         assert_eq!(classify_process("audiodg"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("Blitz"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("game-shim"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("Overwolf"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("RTSS"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("vgm"), ProcRole::NeverTouch);
 
         assert_eq!(classify_process("steam"), ProcRole::Heir);
         assert_eq!(classify_process("Explorer"), ProcRole::Heir);
@@ -1161,6 +1194,12 @@ mod tests {
         ));
         assert!(!is_candidate_game_proc(
             &mk(13, "LeagueCrashHandler64", r"C:\Riot Games\League of Legends\LeagueCrashHandler64.exe"),
+            &folders,
+            &cfg,
+            999,
+        ));
+        assert!(!is_candidate_game_proc(
+            &mk(14, "vgm", r"C:\Program Files\Riot Vanguard\vgm.exe"),
             &folders,
             &cfg,
             999,
