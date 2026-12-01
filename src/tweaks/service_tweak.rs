@@ -181,6 +181,55 @@ impl ServiceGroupTweak {
             .filter(|t| key_exists(RegHive::Hklm, &Self::service_subkey(t.name)))
             .collect()
     }
+
+    pub fn revert_backup_id(id: &str, backups: &BackupStore) -> Result<String, String> {
+        let Some(rec) = backups.load(id)? else {
+            return Err("Nenhum backup encontrado para esta melhoria.".into());
+        };
+        let snap: Vec<ServiceSnapshotEntry> = serde_json::from_value(rec.data)
+            .map_err(|e| format!("Backup de serviços inválido: {e}"))?;
+
+        let mut failures = Vec::new();
+        let mut restored = 0usize;
+        for entry in &snap {
+            let subkey = Self::service_subkey(&entry.name);
+            if !key_exists(RegHive::Hklm, &subkey) {
+                continue;
+            }
+            if let Some(orig) = entry.original_start {
+                if let Err(e) = Self::set_service_start(&entry.name, orig, false, true, false) {
+                    failures.push(e);
+                    continue;
+                }
+            }
+            if let Some(delayed) = entry.original_delayed {
+                let _ = write_value_backup_restore(
+                    RegHive::Hklm,
+                    &subkey,
+                    "DelayedAutostart",
+                    &RegValue::DWord(delayed),
+                )
+                .or_else(|_| {
+                    write_value(
+                        RegHive::Hklm,
+                        &subkey,
+                        "DelayedAutostart",
+                        &RegValue::DWord(delayed),
+                    )
+                });
+            } else {
+                let _ = delete_value(RegHive::Hklm, &subkey, "DelayedAutostart");
+            }
+            restored += 1;
+        }
+
+        if failures.is_empty() {
+            backups.remove(id)?;
+            Ok(format!("{restored} serviço(s) restaurado(s)."))
+        } else {
+            Err(format!("Reversão parcial: {}", failures.join("; ")))
+        }
+    }
 }
 
 impl Tweak for ServiceGroupTweak {
@@ -257,52 +306,7 @@ impl Tweak for ServiceGroupTweak {
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
-        let Some(rec) = backups.load(self.meta.id)? else {
-            return Err("Nenhum backup encontrado para esta melhoria.".into());
-        };
-        let snap: Vec<ServiceSnapshotEntry> = serde_json::from_value(rec.data)
-            .map_err(|e| format!("Backup de serviços inválido: {e}"))?;
-
-        let mut failures = Vec::new();
-        let mut restored = 0usize;
-        for entry in &snap {
-            let subkey = Self::service_subkey(&entry.name);
-            if !key_exists(RegHive::Hklm, &subkey) {
-                continue;
-            }
-            if let Some(orig) = entry.original_start {
-                if let Err(e) = Self::set_service_start(&entry.name, orig, false, true, false) {
-                    failures.push(e);
-                    continue;
-                }
-            }
-            if let Some(delayed) = entry.original_delayed {
-                let _ = write_value_backup_restore(
-                    RegHive::Hklm,
-                    &subkey,
-                    "DelayedAutostart",
-                    &RegValue::DWord(delayed),
-                )
-                .or_else(|_| {
-                    write_value(
-                        RegHive::Hklm,
-                        &subkey,
-                        "DelayedAutostart",
-                        &RegValue::DWord(delayed),
-                    )
-                });
-            } else {
-                let _ = delete_value(RegHive::Hklm, &subkey, "DelayedAutostart");
-            }
-            restored += 1;
-        }
-
-        if failures.is_empty() {
-            backups.remove(self.meta.id)?;
-            Ok(format!("{restored} serviço(s) restaurado(s)."))
-        } else {
-            Err(format!("Reversão parcial: {}", failures.join("; ")))
-        }
+        Self::revert_backup_id(self.meta.id, backups)
     }
 
     fn can_reset_default(&self) -> bool {

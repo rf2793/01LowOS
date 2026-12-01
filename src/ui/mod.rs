@@ -218,7 +218,7 @@ impl LowOsApp {
         app.trigger_scan_shaders(&cc.egui_ctx);
         app.trigger_scan_temp(&cc.egui_ctx);
         if elevated {
-            app.trigger_cleanup_legacy_watchdog(&cc.egui_ctx);
+            app.trigger_startup_migrations(&cc.egui_ctx);
         }
         app
     }
@@ -389,7 +389,8 @@ impl LowOsApp {
         });
     }
 
-    fn trigger_cleanup_legacy_watchdog(&self, ctx: &egui::Context) {
+    fn trigger_startup_migrations(&self, ctx: &egui::Context) {
+        let backups = self.backups.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -405,11 +406,12 @@ if ($null -ne $t) {
                 .map(|o| o.stdout.contains("REMOVED"))
                 .unwrap_or(false);
 
-            let staged = std::env::var_os("ProgramData")
+            let program_data_dir = std::env::var_os("ProgramData")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-                .join("01LowOS")
-                .join("01LowOS.exe");
+                .join("01LowOS");
+
+            let staged = program_data_dir.join("01LowOS.exe");
             if staged.is_file() {
                 let is_self = std::env::current_exe()
                     .ok()
@@ -423,7 +425,39 @@ if ($null -ne $t) {
                 }
             }
 
-            if removed {
+            let legacy_cfg = program_data_dir.join("watchdog_config.json");
+            if legacy_cfg.is_file() {
+                let _ = std::fs::remove_file(&legacy_cfg);
+            }
+
+            let (reverted, errors) =
+                crate::tweaks::catalog::revert_removed_tweaks_if_backed_up(&backups);
+            if !reverted.is_empty() {
+                for id in &reverted {
+                    crate::sys::logger::append_log(&format!(
+                        "[Migracao] [{id}] Revertido automaticamente pelo backup salvo."
+                    ));
+                }
+                if let Ok(list) = backups.list_all() {
+                    let _ = tx.send(AppMsg::BackupsLoaded(list));
+                }
+                let _ = tx.send(AppMsg::Banner {
+                    ok: errors.is_empty(),
+                    text: format!(
+                        "Ajustes removidos revertidos pelo backup ({}) — reinicie o PC para aplicar totalmente.",
+                        reverted.join(", ")
+                    ),
+                });
+                ctx.request_repaint();
+            } else if !errors.is_empty() {
+                let msg = format!("Falha ao reverter ajustes removidos: {}", errors.join("; "));
+                crate::sys::logger::append_log(&format!("[Migracao] ERRO: {msg}"));
+                let _ = tx.send(AppMsg::Banner {
+                    ok: false,
+                    text: msg,
+                });
+                ctx.request_repaint();
+            } else if removed {
                 let _ = tx.send(AppMsg::Banner {
                     ok: true,
                     text: "Tarefa legada do Vigia de Afinidade (01LowOS_Vigia_Rust) removida do Agendador de Tarefas.".into(),

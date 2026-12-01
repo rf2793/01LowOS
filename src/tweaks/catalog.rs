@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::sys::backup::BackupStore;
 use crate::sys::registry::{RegHive, RegValue};
 use crate::tweaks::advanced::{
     ActionCenterSsoTweak, AmdDeepSleepAspmOffTweak, AmdShaderCacheTweak, AmdUlpsOffTweak,
@@ -7,7 +8,7 @@ use crate::tweaks::advanced::{
     DefenderScanThrottleTweak, EdgeBackgroundTweak, EtwAutologgerTweak, FirewallOrphansTweak,
     GpuNicMsiModeTweak, HdAudioIdleOffTweak, HypervisorOffTweak, LegacyHardwareIrqTweak,
     MemoryCompressionTweak, MmAgentPrelaunchTweak, NicPowerMgmtTweak, NvidiaDynamicPstateTweak,
-    NvidiaHdcpOffTweak, NvidiaTelemetryTweak, NvmeStorageMsiTweak, OptionalFeaturesTweak,
+    NvidiaTelemetryTweak, NvmeStorageMsiTweak, OptionalFeaturesTweak,
     PnpUnusedDevicesTweak, PowerOverlayBestPerfTweak, PresentMonFpsTweak, ReservedStorageOffTweak,
     SmartScreenAclTweak,
     SystemAppxTweak, TcpNagleTweak, ThirdPartyBloatTweak, UsbAudioMsiModeTweak,
@@ -52,27 +53,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         },
         vec![RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", dw(2))],
         vec![RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", dw(1))],
-    )));
-
-    list.push(Box::new(RegistryTweak::with_defaults(
-        TweakMeta {
-            id: "gpu.mpo_off",
-            name: "Desativar MPO (Multi-Plane Overlay)",
-            category: Category::GpuLatency,
-            risk: RiskLevel::Low,
-            requires_reboot: true,
-            requires_admin: true,
-            description: "Desativa o Multi-Plane Overlay (DWM) para evitar flicker, microstutters e quedas de flip independente em jogos (especialmente com múltiplos monitores ou overlays).",
-            details: vec![],
-        },
-        vec![
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", dw(5)),
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayMinFPS", dw(0)),
-        ],
-        vec![
-            RegOp::delete(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode"),
-            RegOp::delete(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\Dwm", "OverlayMinFPS"),
-        ],
     )));
 
     list.push(Box::new(RegistryTweak::with_defaults(
@@ -184,7 +164,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(GpuNicMsiModeTweak::new()));
     list.push(Box::new(NvidiaTelemetryTweak::new()));
     list.push(Box::new(NvidiaDynamicPstateTweak::new()));
-    list.push(Box::new(NvidiaHdcpOffTweak::new()));
     list.push(Box::new(NvidiaDrsProfileTweak::new()));
     list.push(Box::new(NvidiaDrsProfileTweak::texture_quality()));
     list.push(Box::new(AudioEnhancementsTweak::new()));
@@ -1532,20 +1511,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
 
     list.push(Box::new(ServiceGroupTweak::new(
         TweakMeta {
-            id: "svc.eventlog_off",
-            name: "Serviço: Desativar EventLog (Log de Eventos do Windows)",
-            category: Category::WindowsServices,
-            risk: RiskLevel::High,
-            requires_reboot: true,
-            requires_admin: true,
-            description: "Desativa o Windows Event Log, reduzindo escritas contínuas em disco e overhead em segundo plano. Atenção: impede visualizar registros de erros e eventos no Visualizador de Eventos.",
-            details: vec![],
-        },
-        vec![ServiceTarget::disable_default_auto("EventLog")],
-    )));
-
-    list.push(Box::new(ServiceGroupTweak::new(
-        TweakMeta {
             id: "svc.hidserv_off",
             name: "Serviço: Desativar hidserv (Botões de Volume/Mídia do teclado)",
             category: Category::WindowsServices,
@@ -1625,44 +1590,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             ServiceTarget::disable("wlpasvc"),
             ServiceTarget::disable("wcncsvc"),
             ServiceTarget::disable("WFDSConMgrSvc"),
-        ],
-    )));
-
-    list.push(Box::new(ServiceGroupTweak::new(
-        TweakMeta {
-            id: "svc.themes_storsvc_sysmain_off",
-            name: "Serviços de Sistema: Themes, StorSvc, SysMain, DusmSvc e Ndu",
-            category: Category::WindowsServices,
-            risk: RiskLevel::Medium,
-            requires_reboot: true,
-            requires_admin: true,
-            description: "Desativa Temas, Servico de Armazenamento, Superfetch/SysMain, Uso de Dados (DusmSvc) e driver de contagem de dados (Ndu). Atencao: com jogos em HD mecanico o SysMain acelera o carregamento; nesse caso nao aplique.",
-            details: vec![],
-        },
-        vec![
-            ServiceTarget::disable_default_auto("Themes"),
-            ServiceTarget::disable("StorSvc"),
-            ServiceTarget::disable_default_auto("SysMain"),
-            ServiceTarget::disable_default_auto("DusmSvc"),
-            ServiceTarget::disable("Ndu"),
-        ],
-    )));
-
-    list.push(Box::new(ServiceGroupTweak::new(
-        TweakMeta {
-            id: "svc.sens_eventsystem_off",
-            name: "Serviços COM+: SENS, EventSystem e COMSysApp",
-            category: Category::WindowsServices,
-            risk: RiskLevel::Medium,
-            requires_reboot: true,
-            requires_admin: true,
-            description: "Desativa o Sistema de Eventos COM+ e Notificação de Eventos do Sistema em segundo plano, reduzindo processos e threads ociosos.",
-            details: vec![],
-        },
-        vec![
-            ServiceTarget::disable_default_auto("SENS"),
-            ServiceTarget::disable_default_auto("EventSystem"),
-            ServiceTarget::disable("COMSysApp"),
         ],
     )));
 
@@ -1917,7 +1844,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
 
 pub const SAFE_GAMING_PRESET: &[&str] = &[
     "gpu.hags",
-    "gpu.mpo_off",
     "gpu.windowed_optimizations",
     "gpu.game_mode",
     "gpu.gamebar_presence_off",
@@ -1986,6 +1912,40 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "tasks.windows_bloat",
     "tasks.legacy_cleanup",
 ];
+
+pub const REMOVED_REG_TWEAK_IDS: &[&str] = &["gpu.mpo_off", "gpu.nvidia_hdcp_off"];
+pub const REMOVED_SVC_TWEAK_IDS: &[&str] = &[
+    "svc.eventlog_off",
+    "svc.themes_storsvc_sysmain_off",
+    "svc.sens_eventsystem_off",
+];
+
+/// Reverts any previously applied tweaks that were removed from the catalog
+/// for breaking Electron/Chromium apps, using their exact saved backups.
+/// Returns `(reverted_ids, errors)`.
+pub fn revert_removed_tweaks_if_backed_up(
+    backups: &BackupStore,
+) -> (Vec<&'static str>, Vec<String>) {
+    let mut reverted = Vec::new();
+    let mut errors = Vec::new();
+    for &id in REMOVED_REG_TWEAK_IDS {
+        if backups.exists(id) {
+            match RegistryTweak::revert_backup_id(id, backups) {
+                Ok(_) => reverted.push(id),
+                Err(e) => errors.push(format!("{id}: {e}")),
+            }
+        }
+    }
+    for &id in REMOVED_SVC_TWEAK_IDS {
+        if backups.exists(id) {
+            match ServiceGroupTweak::revert_backup_id(id, backups) {
+                Ok(_) => reverted.push(id),
+                Err(e) => errors.push(format!("{id}: {e}")),
+            }
+        }
+    }
+    (reverted, errors)
+}
 
 pub fn validate_catalog(catalog: &[Box<dyn Tweak>]) -> Result<(), String> {
     let mut ids = HashSet::new();
@@ -2126,6 +2086,12 @@ mod tests {
                 assert!(!low.contains("wcmsvc: disabled"), "Wcmsvc deve ficar mantido para ExitLag/VPN! {}", meta.id);
                 assert!(!low.contains("ndisvirtualbus"), "NdisVirtualBus deve ficar mantido para ExitLag/VPN! {}", meta.id);
                 assert!(!low.contains("winhttpautoproxysvc: disabled"), "WinHttpAutoProxySvc é dependência de iphlpsvc/Wcmsvc! {}", meta.id);
+                assert!(!low.contains("overlaytestmode"), "MPO off deve ficar removido (conflito Electron/Chromium)! {}", meta.id);
+                assert!(!low.contains("rmhdcpkeyglobzero"), "HDCP off deve ficar removido! {}", meta.id);
+                assert!(!low.contains("eventlog: disabled"), "EventLog deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("themes: disabled"), "Themes deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("sens: disabled"), "SENS deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("eventsystem: disabled"), "EventSystem deve ficar mantido! {}", meta.id);
             }
         }
 

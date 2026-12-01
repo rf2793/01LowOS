@@ -245,6 +245,20 @@ impl RegistryTweak {
         }
         Ok(())
     }
+
+    pub fn revert_backup_id(id: &str, backups: &BackupStore) -> Result<String, String> {
+        let Some(rec) = backups.load(id)? else {
+            return Err("Nenhum backup encontrado para esta melhoria.".into());
+        };
+        let snapshot: Vec<RegSnapshotEntry> = serde_json::from_value(rec.data)
+            .map_err(|e| format!("Backup inválido para {id}: {e}"))?;
+        Self::restore_snapshot(&snapshot)?;
+        backups.remove(id)?;
+        Ok(format!(
+            "Restauradas {} entradas ao estado original.",
+            snapshot.len()
+        ))
+    }
 }
 
 impl Tweak for RegistryTweak {
@@ -339,17 +353,7 @@ impl Tweak for RegistryTweak {
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
-        let Some(rec) = backups.load(self.meta.id)? else {
-            return Err("Nenhum backup encontrado para esta melhoria.".into());
-        };
-        let snapshot: Vec<RegSnapshotEntry> = serde_json::from_value(rec.data)
-            .map_err(|e| format!("Backup inválido para {}: {e}", self.meta.id))?;
-        Self::restore_snapshot(&snapshot)?;
-        backups.remove(self.meta.id)?;
-        Ok(format!(
-            "Restauradas {} entradas ao estado original.",
-            snapshot.len()
-        ))
+        Self::revert_backup_id(self.meta.id, backups)
     }
 
     fn can_reset_default(&self) -> bool {

@@ -12,7 +12,9 @@ use eframe::egui;
 
 use crate::sys::backup::BackupStore;
 use crate::sys::elevation::is_elevated;
-use crate::tweaks::catalog::{build_catalog, validate_catalog};
+use crate::tweaks::catalog::{
+    build_catalog, revert_removed_tweaks_if_backed_up, validate_catalog,
+};
 use crate::ui::LowOsApp;
 
 fn print_help() {
@@ -24,6 +26,7 @@ fn print_help() {
     println!("  01LowOS.exe --apply <id>         Aplica uma melhoria específica com backup");
     println!("  01LowOS.exe --revert <id>        Reverte uma melhoria específica pelo backup");
     println!("  01LowOS.exe --reset-default <id> Restaura para o padrão do Windows sem backup");
+    println!("  01LowOS.exe --revert-removed     Reverte pelo backup ajustes removidos do catálogo");
     println!("  01LowOS.exe --self-test          Testa aplicar+reverter melhorias pendentes");
     println!("  01LowOS.exe --self-test-all      Inclui AppX e Optional Features no auto-teste");
 }
@@ -132,6 +135,30 @@ fn main() {
                     1
                 }
             },
+            "--revert-removed" => {
+                if !is_elevated() {
+                    eprintln!("Requer execução como Administrador.");
+                    1
+                } else {
+                    let backups = BackupStore::default_store();
+                    let (reverted, errors) = revert_removed_tweaks_if_backed_up(&backups);
+                    if reverted.is_empty() && errors.is_empty() {
+                        println!("Nenhum backup de ajuste removido encontrado.");
+                    } else {
+                        for id in &reverted {
+                            crate::sys::logger::append_log(&format!(
+                                "[CLI] OK [{id}]: Revertido pelo backup."
+                            ));
+                            println!("OK [{id}]: Revertido pelo backup.");
+                        }
+                        for err in &errors {
+                            crate::sys::logger::append_log(&format!("[CLI] ERRO: {err}"));
+                            eprintln!("ERRO: {err}");
+                        }
+                    }
+                    if errors.is_empty() { 0 } else { 1 }
+                }
+            }
             "--self-test" => {
                 let catalog: Vec<std::sync::Arc<dyn crate::tweaks::Tweak>> =
                     build_catalog().into_iter().map(std::sync::Arc::from).collect();
