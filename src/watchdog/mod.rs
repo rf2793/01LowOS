@@ -15,16 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::sys::cmd::run_powershell_checked;
 use folders::discover_game_folders;
 use win32::{
-    boost_current_process_temporarily, detect_cpu_topology, get_process_affinity_and_priority,
-    has_visible_window_for_pids, list_processes, list_processes_fast,
-    set_process_affinity_and_priority, CpuTopology, Gpu3dMonitor, ProcInfo, ProcPriority,
+    boost_current_process_temporarily, cpu_set_ids_for_mask, detect_cpu_topology,
+    get_foreground_pid, get_process_affinity_and_priority, get_process_default_cpu_sets,
+    has_visible_window_for_pids, list_processes, list_processes_fast, query_system_cpu_sets,
+    set_process_affinity_and_priority, set_process_default_cpu_sets, set_process_priority_only,
+    CpuTopology, Gpu3dMonitor, ProcInfo, ProcPriority,
 };
 
 pub const TASK_NAME: &str = "01LowOS_Vigia_Rust";
 pub const TASK_PATH: &str = r"\01LowOS\";
 
 pub const HEIRS: &[&str] = &[
-    "explorer",
     "steam",
     "EADesktop",
     "EpicGamesLauncher",
@@ -287,13 +288,41 @@ pub fn classify_process(stem: &str) -> ProcRole {
 
 #[derive(Debug, Clone)]
 pub struct SavedProcState {
+    pub cpu_sets: Vec<u32>,
     pub affinity: usize,
     pub priority: ProcPriority,
+    pub used_cpu_sets: bool,
     pub changed_priority: bool,
 }
 
 pub fn should_skip_isolation_for_priority(pri: ProcPriority) -> bool {
     pri == ProcPriority::Idle || pri.is_high_or_realtime()
+}
+
+fn restore_single_process(pid: u32, state: &SavedProcState) {
+    let Some((cur_aff, cur_pri)) = get_process_affinity_and_priority(pid) else {
+        return;
+    };
+    if state.used_cpu_sets {
+        let _ = set_process_default_cpu_sets(pid, &state.cpu_sets);
+        if state.changed_priority && cur_pri != state.priority {
+            let _ = set_process_priority_only(pid, state.priority);
+        }
+    } else {
+        let target_aff = if cur_aff != state.affinity {
+            Some(state.affinity)
+        } else {
+            None
+        };
+        let target_pri = if state.changed_priority && cur_pri != state.priority {
+            Some(state.priority)
+        } else {
+            None
+        };
+        if target_aff.is_some() || target_pri.is_some() {
+            let _ = set_process_affinity_and_priority(pid, target_aff, target_pri);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -558,6 +587,10 @@ impl Drop for WatchdogEngine {
 fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) {
     let self_pid = std::process::id();
     let topo = detect_cpu_topology();
+    let sys_cpu_sets = query_system_cpu_sets();
+    let bg_cpu_sets = cpu_set_ids_for_mask(&sys_cpu_sets, topo.background_mask);
+    let game_cpu_sets = cpu_set_ids_for_mask(&sys_cpu_sets, topo.game_mask);
+    let use_cpu_sets = !bg_cpu_sets.is_empty() && !game_cpu_sets.is_empty();
     let mut cfg = snap
         .lock()
         .map(|g| g.config.clone())
@@ -574,16 +607,28 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
     push_log(
         &snap,
         format!(
-            "Vigia Rust iniciado: {} threads ({} físicos, SMT {}), game=0x{:X}, bg=0x{:X}, GPU3D={}, {} pastas",
+            "Vigia Rust iniciado: {} threads ({} físicos, SMT {}), game=0x{:X}, bg=0x{:X}, Modo={}, GPU3D={}, {} pastas",
             topo.logical_count,
             topo.physical_cores,
             if topo.smt_enabled { "ON" } else { "OFF" },
             topo.game_mask,
             topo.background_mask,
+            if use_cpu_sets { "SoftCpuSets" } else { "HardAffinity" },
             if gpu_mon.is_some() { "PDH" } else { "Fallback" },
             folders.len()
         ),
     );
+
+    // One-time cleanup if explorer.exe still carries restricted affinity from an earlier version
+    for p in list_processes_fast() {
+        if p.name_stem.eq_ignore_ascii_case("explorer") {
+            if let Some((aff, _)) = get_process_affinity_and_priority(p.pid) {
+                if aff != topo.all_mask {
+                    let _ = set_process_affinity_and_priority(p.pid, Some(topo.all_mask), None);
+                }
+            }
+        }
+    }
 
     let mut saved: HashMap<u32, SavedProcState> = HashMap::new();
     let mut refused: HashSet<u32> = HashSet::new();
@@ -668,21 +713,31 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                 }
             }
 
-            // Force game processes onto game_mask and >= Normal priority
+            // Prefer game cores via Soft CPU Sets (or HardAffinity fallback) and >= Normal priority
             for &gid in &game_ids {
                 if let Some((aff, pri)) = get_process_affinity_and_priority(gid) {
-                    let target_aff = if aff != topo.game_mask {
-                        Some(topo.game_mask)
+                    if use_cpu_sets {
+                        let cur_sets = get_process_default_cpu_sets(gid).unwrap_or_default();
+                        if cur_sets != game_cpu_sets {
+                            let _ = set_process_default_cpu_sets(gid, &game_cpu_sets);
+                        }
+                        if pri.is_low() {
+                            let _ = set_process_priority_only(gid, ProcPriority::Normal);
+                        }
                     } else {
-                        None
-                    };
-                    let target_pri = if pri.is_low() {
-                        Some(ProcPriority::Normal)
-                    } else {
-                        None
-                    };
-                    if target_aff.is_some() || target_pri.is_some() {
-                        let _ = set_process_affinity_and_priority(gid, target_aff, target_pri);
+                        let target_aff = if aff != topo.game_mask {
+                            Some(topo.game_mask)
+                        } else {
+                            None
+                        };
+                        let target_pri = if pri.is_low() {
+                            Some(ProcPriority::Normal)
+                        } else {
+                            None
+                        };
+                        if target_aff.is_some() || target_pri.is_some() {
+                            let _ = set_process_affinity_and_priority(gid, target_aff, target_pri);
+                        }
                     }
                 }
             }
@@ -737,6 +792,10 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
             }
 
             if gpu_confirmed {
+                let fg_pid = get_foreground_pid().filter(|pid| !game_ids.contains(pid));
+                let fg_stem = fg_pid
+                    .and_then(|pid| proc_map.get(&pid).map(|p| p.name_stem.as_str()));
+
                 for p in &procs {
                     if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || game_ids.contains(&p.pid) {
                         continue;
@@ -749,6 +808,15 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                         continue;
                     }
 
+                    let is_foreground_app = fg_pid == Some(p.pid)
+                        || fg_stem.is_some_and(|s| p.name_stem.eq_ignore_ascii_case(s));
+                    if is_foreground_app {
+                        if let Some(prev) = saved.remove(&p.pid) {
+                            restore_single_process(p.pid, &prev);
+                        }
+                        continue;
+                    }
+
                     let Some((cur_aff, cur_pri)) = get_process_affinity_and_priority(p.pid) else {
                         refused.insert(p.pid);
                         continue;
@@ -756,13 +824,7 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
 
                     if should_skip_isolation_for_priority(cur_pri) {
                         if let Some(prev) = saved.remove(&p.pid) {
-                            if cur_aff != prev.affinity {
-                                let _ = set_process_affinity_and_priority(
-                                    p.pid,
-                                    Some(prev.affinity),
-                                    None,
-                                );
-                            }
+                            restore_single_process(p.pid, &prev);
                         }
                         continue;
                     }
@@ -775,48 +837,83 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                         }
                         _ => None,
                     };
-
-                    let set_aff = if cur_aff != topo.background_mask {
-                        Some(topo.background_mask)
-                    } else {
-                        None
-                    };
                     let set_pri = desired_pri.filter(|&d| d != cur_pri);
 
-                    if !saved.contains_key(&p.pid) {
-                        let orig_aff = if cur_aff == topo.background_mask {
-                            if let Some(parent_saved) = saved.get(&p.parent_pid) {
-                                parent_saved.affinity
-                            } else {
-                                topo.all_mask
-                            }
-                        } else {
-                            cur_aff
-                        };
-                        let orig_pri = if cur_aff == topo.background_mask && cur_pri.is_low() {
-                            ProcPriority::Normal
-                        } else {
-                            cur_pri
-                        };
-                        saved.insert(
-                            p.pid,
-                            SavedProcState {
-                                affinity: orig_aff,
-                                priority: orig_pri,
+                    if use_cpu_sets {
+                        let cur_sets = get_process_default_cpu_sets(p.pid).unwrap_or_default();
+                        let need_sets = cur_sets != bg_cpu_sets;
+                        saved
+                            .entry(p.pid)
+                            .and_modify(|e| {
+                                if set_pri.is_some() {
+                                    e.changed_priority = true;
+                                }
+                            })
+                            .or_insert_with(|| SavedProcState {
+                                cpu_sets: cur_sets,
+                                affinity: cur_aff,
+                                priority: cur_pri,
+                                used_cpu_sets: true,
                                 changed_priority: set_pri.is_some(),
-                            },
-                        );
-                    } else if set_pri.is_some() {
-                        if let Some(entry) = saved.get_mut(&p.pid) {
-                            entry.changed_priority = true;
-                        }
-                    }
+                            });
 
-                    if (set_aff.is_some() || set_pri.is_some())
-                        && set_process_affinity_and_priority(p.pid, set_aff, set_pri).is_err()
-                    {
-                        saved.remove(&p.pid);
-                        refused.insert(p.pid);
+                        let mut failed = false;
+                        if need_sets && set_process_default_cpu_sets(p.pid, &bg_cpu_sets).is_err() {
+                            failed = true;
+                        }
+                        if !failed {
+                            if let Some(pri) = set_pri {
+                                if set_process_priority_only(p.pid, pri).is_err() {
+                                    failed = true;
+                                }
+                            }
+                        }
+                        if failed {
+                            saved.remove(&p.pid);
+                            refused.insert(p.pid);
+                        }
+                    } else {
+                        let set_aff = if cur_aff != topo.background_mask {
+                            Some(topo.background_mask)
+                        } else {
+                            None
+                        };
+
+                        let parent_aff = saved.get(&p.parent_pid).map(|s| s.affinity);
+                        saved
+                            .entry(p.pid)
+                            .and_modify(|e| {
+                                if set_pri.is_some() {
+                                    e.changed_priority = true;
+                                }
+                            })
+                            .or_insert_with(|| {
+                                let orig_aff = if cur_aff == topo.background_mask {
+                                    parent_aff.unwrap_or(topo.all_mask)
+                                } else {
+                                    cur_aff
+                                };
+                                let orig_pri =
+                                    if cur_aff == topo.background_mask && cur_pri.is_low() {
+                                        ProcPriority::Normal
+                                    } else {
+                                        cur_pri
+                                    };
+                                SavedProcState {
+                                    cpu_sets: Vec::new(),
+                                    affinity: orig_aff,
+                                    priority: orig_pri,
+                                    used_cpu_sets: false,
+                                    changed_priority: set_pri.is_some(),
+                                }
+                            });
+
+                        if (set_aff.is_some() || set_pri.is_some())
+                            && set_process_affinity_and_priority(p.pid, set_aff, set_pri).is_err()
+                        {
+                            saved.remove(&p.pid);
+                            refused.insert(p.pid);
+                        }
                     }
                 }
             }
@@ -835,10 +932,15 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                 );
             }
 
-            // Outside games: keep Explorer and launchers inheriting game_mask
+            // Outside games: keep game launchers preferring game cores for anti-cheat child inheritance
             for p in &procs {
                 if matches_ci(HEIRS, &p.name_stem) {
-                    if let Some((aff, _)) = get_process_affinity_and_priority(p.pid) {
+                    if use_cpu_sets {
+                        let cur_sets = get_process_default_cpu_sets(p.pid).unwrap_or_default();
+                        if cur_sets != game_cpu_sets {
+                            let _ = set_process_default_cpu_sets(p.pid, &game_cpu_sets);
+                        }
+                    } else if let Some((aff, _)) = get_process_affinity_and_priority(p.pid) {
                         if aff != topo.game_mask {
                             let _ = set_process_affinity_and_priority(
                                 p.pid,
@@ -875,7 +977,11 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
     let restored = restore_all_background(&mut saved, &topo);
     for p in list_processes_fast() {
         if matches_ci(HEIRS, &p.name_stem) {
-            let _ = set_process_affinity_and_priority(p.pid, Some(topo.all_mask), None);
+            if use_cpu_sets {
+                let _ = set_process_default_cpu_sets(p.pid, &[]);
+            } else {
+                let _ = set_process_affinity_and_priority(p.pid, Some(topo.all_mask), None);
+            }
         }
     }
     if let Ok(mut g) = snap.lock() {
@@ -896,22 +1002,8 @@ fn restore_all_background(saved: &mut HashMap<u32, SavedProcState>, topo: &CpuTo
     boost_current_process_temporarily(true);
     let mut restored = 0usize;
     for (pid, state) in saved.drain() {
-        if let Some((cur_aff, cur_pri)) = get_process_affinity_and_priority(pid) {
-            let target_aff = if cur_aff != state.affinity {
-                Some(state.affinity)
-            } else {
-                None
-            };
-            let target_pri = if state.changed_priority && cur_pri != state.priority {
-                Some(state.priority)
-            } else {
-                None
-            };
-            if target_aff.is_some() || target_pri.is_some() {
-                let _ = set_process_affinity_and_priority(pid, target_aff, target_pri);
-            }
-            restored += 1;
-        }
+        restore_single_process(pid, &state);
+        restored += 1;
     }
     let self_pid = std::process::id();
     for p in list_processes_fast() {
@@ -1130,7 +1222,7 @@ mod tests {
         assert_eq!(classify_process("audiodg"), ProcRole::NeverTouch);
 
         assert_eq!(classify_process("steam"), ProcRole::Heir);
-        assert_eq!(classify_process("Explorer"), ProcRole::Heir);
+        assert_eq!(classify_process("Explorer"), ProcRole::CommonOther);
 
         assert_eq!(classify_process("Discord"), ProcRole::ProtectedCore0);
         assert_eq!(classify_process("EALocalHostSvc"), ProcRole::BelowNormalBg);

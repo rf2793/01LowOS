@@ -8,6 +8,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
@@ -25,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +317,166 @@ pub fn get_process_affinity_and_priority(pid: u32) -> Option<(usize, ProcPriorit
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuSetEntry {
+    pub id: u32,
+    pub group: u16,
+    pub logical_index: u8,
+}
+
+fn parse_cpu_set_buffer(buf: &[u8]) -> Vec<CpuSetEntry> {
+    const MIN_RECORD_LEN: usize = 16;
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset + MIN_RECORD_LEN <= buf.len() {
+        let size = u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        if size < MIN_RECORD_LEN || offset + size > buf.len() {
+            break;
+        }
+        let rec_type = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+        if rec_type == 0 {
+            let id = u32::from_ne_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
+            let group = u16::from_ne_bytes(buf[offset + 12..offset + 14].try_into().unwrap());
+            let logical_index = buf[offset + 14];
+            entries.push(CpuSetEntry {
+                id,
+                group,
+                logical_index,
+            });
+        }
+        offset += size;
+    }
+    entries
+}
+
+pub fn cpu_set_ids_for_mask(entries: &[CpuSetEntry], mask: usize) -> Vec<u32> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.group == 0
+                && (e.logical_index as usize) < (usize::BITS as usize)
+                && (mask & (1usize << e.logical_index)) != 0
+        })
+        .map(|e| e.id)
+        .collect()
+}
+
+type PfnGetSystemCpuSetInformation =
+    unsafe extern "system" fn(*mut u8, u32, *mut u32, HANDLE, u32) -> BOOL;
+type PfnGetProcessDefaultCpuSets =
+    unsafe extern "system" fn(HANDLE, *mut u32, u32, *mut u32) -> BOOL;
+type PfnSetProcessDefaultCpuSets = unsafe extern "system" fn(HANDLE, *const u32, u32) -> BOOL;
+
+fn kernel32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
+    unsafe {
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(k32.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        GetProcAddress(hmod, name.as_ptr().cast::<u8>())
+    }
+}
+
+pub fn query_system_cpu_sets() -> Vec<CpuSetEntry> {
+    let Some(raw_fn) = kernel32_proc(c"GetSystemCpuSetInformation") else {
+        return Vec::new();
+    };
+    let func: PfnGetSystemCpuSetInformation = unsafe { std::mem::transmute(raw_fn) };
+    let mut len: u32 = 0;
+    unsafe {
+        func(null_mut(), 0, &mut len, null_mut(), 0);
+    }
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok = unsafe { func(buf.as_mut_ptr(), len, &mut len, null_mut(), 0) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let used = buf.len().min(len as usize);
+    parse_cpu_set_buffer(&buf[..used])
+}
+
+pub fn get_process_default_cpu_sets(pid: u32) -> Option<Vec<u32>> {
+    let raw_fn = kernel32_proc(c"GetProcessDefaultCpuSets")?;
+    let func: PfnGetProcessDefaultCpuSets = unsafe { std::mem::transmute(raw_fn) };
+    unsafe {
+        let mut h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            h = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        }
+        if h.is_null() {
+            return None;
+        }
+        let mut required: u32 = 0;
+        let ok1 = func(h, null_mut(), 0, &mut required);
+        if ok1 != 0 && required == 0 {
+            CloseHandle(h);
+            return Some(Vec::new());
+        }
+        if required == 0 {
+            CloseHandle(h);
+            return None;
+        }
+        let mut ids = vec![0u32; required as usize];
+        let mut required2: u32 = 0;
+        let ok2 = func(h, ids.as_mut_ptr(), required, &mut required2);
+        CloseHandle(h);
+        if ok2 == 0 {
+            return None;
+        }
+        ids.truncate((required2 as usize).min(ids.len()));
+        Some(ids)
+    }
+}
+
+pub fn set_process_default_cpu_sets(pid: u32, ids: &[u32]) -> Result<(), ()> {
+    const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000;
+    let Some(raw_fn) = kernel32_proc(c"SetProcessDefaultCpuSets") else {
+        return Err(());
+    };
+    let func: PfnSetProcessDefaultCpuSets = unsafe { std::mem::transmute(raw_fn) };
+    unsafe {
+        let mut h = OpenProcess(PROCESS_SET_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        }
+        if h.is_null() {
+            return Err(());
+        }
+        let ptr = if ids.is_empty() { null() } else { ids.as_ptr() };
+        let ok = func(h, ptr, ids.len() as u32);
+        CloseHandle(h);
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
+pub fn set_process_priority_only(pid: u32, priority: ProcPriority) -> Result<(), ()> {
+    set_process_affinity_and_priority(pid, None, Some(priority))
+}
+
+pub fn get_foreground_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid > 0 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn set_process_affinity_and_priority(
     pid: u32,
     affinity: Option<usize>,
@@ -523,7 +684,8 @@ pub fn try_acquire_watchdog_lock() -> Option<InstanceGuard> {
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_cpu_topology, parse_processor_core_records, CpuTopology, RelationProcessorCore,
+        cpu_set_ids_for_mask, detect_cpu_topology, parse_cpu_set_buffer,
+        parse_processor_core_records, query_system_cpu_sets, CpuTopology, RelationProcessorCore,
     };
 
     #[test]
@@ -580,5 +742,34 @@ mod tests {
             topo.game_mask
         );
         assert!(topo.physical_cores >= 1 && topo.physical_cores <= topo.logical_count);
+    }
+
+    #[test]
+    fn parse_cpu_set_buffer_and_mask_mapping_works() {
+        const REC_SIZE: usize = 32;
+        let mut buf = vec![0u8; REC_SIZE * 8];
+        for i in 0..8 {
+            let base = i * REC_SIZE;
+            buf[base..base + 4].copy_from_slice(&(REC_SIZE as u32).to_ne_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&0u32.to_ne_bytes());
+            let id = 0x100u32 + i as u32;
+            buf[base + 8..base + 12].copy_from_slice(&id.to_ne_bytes());
+            buf[base + 12..base + 14].copy_from_slice(&0u16.to_ne_bytes());
+            buf[base + 14] = i as u8;
+        }
+        let entries = parse_cpu_set_buffer(&buf);
+        assert_eq!(entries.len(), 8);
+        assert_eq!(cpu_set_ids_for_mask(&entries, 0x3), vec![0x100, 0x101]);
+        assert_eq!(
+            cpu_set_ids_for_mask(&entries, 0xFC),
+            vec![0x102, 0x103, 0x104, 0x105, 0x106, 0x107]
+        );
+    }
+
+    #[test]
+    fn query_system_cpu_sets_live_sanity() {
+        let sets = query_system_cpu_sets();
+        println!("LIVE_CPU_SETS count={}", sets.len());
+        assert!(!sets.is_empty());
     }
 }
