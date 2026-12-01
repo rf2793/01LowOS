@@ -1890,7 +1890,7 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             risk: RiskLevel::Low,
             requires_reboot: false,
             requires_admin: true,
-            description: "Desativa tarefas antigas caso existam (ReaplicarAjustesHardware, IsolateAudioDG, LockHighResTimer, DXVK_Global_AutoDeploy).",
+            description: "Desativa tarefas antigas caso existam (ReaplicarAjustesHardware, IsolateAudioDG, LockHighResTimer, DXVK_Global_AutoDeploy, 01LowOS_Vigia_Rust).",
             details: vec![],
         },
         [
@@ -1898,6 +1898,7 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             r"\IsolateAudioDG",
             r"\LockHighResTimer",
             r"\DXVK_Global_AutoDeploy",
+            r"\01LowOS\01LowOS_Vigia_Rust",
         ]
         .iter()
         .map(|p| TaskPattern {

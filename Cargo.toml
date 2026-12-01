@@ -2,7 +2,7 @@
 name = "lowos"
 version = "0.1.0"
 edition = "2021"
-description = "01LowOS — Otimizador Modular, Vigia de Afinidade de Jogos, Aplicativos e Build ISO em Rust"
+description = "01LowOS — Otimizador Modular, Ferramentas Gamer, Aplicativos e Build ISO em Rust"
 
 [[bin]]
 name = "01LowOS"
@@ -20,13 +20,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Threading",
-    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",
-    "Win32_System_RemoteDesktop",
     "Win32_System_Console",
-    "Win32_System_Performance",
     "Win32_System_LibraryLoader",
-    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",

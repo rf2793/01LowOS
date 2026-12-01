@@ -3,7 +3,6 @@ pub mod backups_view;
 pub mod iso_view;
 pub mod tools_view;
 pub mod tweaks_view;
-pub mod watchdog_view;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,12 +18,10 @@ use crate::sys::backup::{BackupRecord, BackupStore};
 use crate::sys::elevation::{is_elevated, relaunch_elevated};
 use crate::tweaks::catalog::build_catalog;
 use crate::tweaks::{Category, Tweak, TweakStatus};
-use crate::watchdog::{sync_autostart_if_installed, WatchdogEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Tweaks,
-    Watchdog,
     Tools,
     Apps,
     IsoBuild,
@@ -53,7 +50,6 @@ pub enum AppMsg {
         has_backup: bool,
     },
     CheckAllFinished,
-    WatchdogTaskStatus(bool),
     AppsChecked(Vec<(String, bool)>),
     AppLog(String),
     AppInstallDone {
@@ -106,11 +102,6 @@ pub struct LowOsApp {
     pub category_filter: Option<Category>,
     pub status_filter: StatusFilter,
 
-    pub watchdog: WatchdogEngine,
-    pub watchdog_task_installed: bool,
-    pub wd_new_folder: String,
-    pub wd_new_ignored: String,
-
     pub apps: Vec<AppEntry>,
     pub apps_installed: HashMap<String, bool>,
     pub apps_busy: bool,
@@ -128,7 +119,6 @@ pub struct LowOsApp {
     pub self_test_busy: bool,
     pub session_logs: Vec<String>,
     pub banner: Option<(bool, String)>,
-    pub minimized_to_tray: bool,
     pub show_donate_modal: bool,
 
     pub cfg_exe_input: String,
@@ -188,10 +178,6 @@ impl LowOsApp {
             search_query: String::new(),
             category_filter: None,
             status_filter: StatusFilter::All,
-            watchdog: WatchdogEngine::new(),
-            watchdog_task_installed: false,
-            wd_new_folder: String::new(),
-            wd_new_ignored: String::new(),
             apps,
             apps_installed: HashMap::new(),
             apps_busy: false,
@@ -211,7 +197,6 @@ impl LowOsApp {
                 if elevated { "SIM" } else { "NÃO" }
             )],
             banner: None,
-            minimized_to_tray: false,
             show_donate_modal: false,
             cfg_exe_input: String::new(),
             cfg_disabled_list: Vec::new(),
@@ -229,30 +214,11 @@ impl LowOsApp {
         app.trigger_check_all(&cc.egui_ctx);
         app.trigger_refresh_backups(&cc.egui_ctx);
         app.trigger_check_apps(&cc.egui_ctx);
-        app.trigger_check_watchdog_task(&cc.egui_ctx);
         app.trigger_refresh_cfg(&cc.egui_ctx);
         app.trigger_scan_shaders(&cc.egui_ctx);
         app.trigger_scan_temp(&cc.egui_ctx);
-        let auto_start = std::env::args().any(|a| a == "--start-watchdog")
-            || app
-                .watchdog
-                .snapshot
-                .lock()
-                .map(|g| g.config.auto_start_in_gui)
-                .unwrap_or(false);
-        if auto_start {
-            app.watchdog.start();
-        }
-        {
-            let snap = std::sync::Arc::clone(&app.watchdog.snapshot);
-            let ctx_wd = cc.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let found = crate::watchdog::folders::discover_game_folders();
-                if let Ok(mut g) = snap.lock() {
-                    g.folders = found;
-                }
-                ctx_wd.request_repaint();
-            });
+        if elevated {
+            app.trigger_cleanup_legacy_watchdog(&cc.egui_ctx);
         }
         app
     }
@@ -423,16 +389,47 @@ impl LowOsApp {
         });
     }
 
-    pub fn trigger_check_watchdog_task(&self, ctx: &egui::Context) {
+    fn trigger_cleanup_legacy_watchdog(&self, ctx: &egui::Context) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let (ok, repaired_msg) = sync_autostart_if_installed();
-            let _ = tx.send(AppMsg::WatchdogTaskStatus(ok));
-            if let Some(text) = repaired_msg {
-                let _ = tx.send(AppMsg::Banner { ok: true, text });
+            let ps = r#"
+$t = Get-ScheduledTask -TaskPath '\01LowOS\' -TaskName '01LowOS_Vigia_Rust' -ErrorAction SilentlyContinue
+if ($null -ne $t) {
+    Stop-ScheduledTask -TaskPath '\01LowOS\' -TaskName '01LowOS_Vigia_Rust' -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskPath '\01LowOS\' -TaskName '01LowOS_Vigia_Rust' -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Output 'REMOVED'
+}
+"#;
+            let removed = crate::sys::cmd::run_powershell(ps)
+                .map(|o| o.stdout.contains("REMOVED"))
+                .unwrap_or(false);
+
+            let staged = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+                .join("01LowOS")
+                .join("01LowOS.exe");
+            if staged.is_file() {
+                let is_self = std::env::current_exe()
+                    .ok()
+                    .map(|p| {
+                        p.to_string_lossy()
+                            .eq_ignore_ascii_case(&staged.to_string_lossy())
+                    })
+                    .unwrap_or(false);
+                if !is_self {
+                    let _ = std::fs::remove_file(&staged);
+                }
             }
-            ctx.request_repaint();
+
+            if removed {
+                let _ = tx.send(AppMsg::Banner {
+                    ok: true,
+                    text: "Tarefa legada do Vigia de Afinidade (01LowOS_Vigia_Rust) removida do Agendador de Tarefas.".into(),
+                });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -552,9 +549,6 @@ impl LowOsApp {
                 AppMsg::CheckAllFinished => {
                     self.checking_all = false;
                 }
-                AppMsg::WatchdogTaskStatus(ok) => {
-                    self.watchdog_task_installed = ok;
-                }
                 AppMsg::AppsChecked(rows) => {
                     for (name, inst) in rows {
                         self.apps_installed.insert(name, inst);
@@ -664,39 +658,11 @@ impl LowOsApp {
             }
         }
     }
-
-    pub fn minimize_to_tray(&mut self, ctx: &egui::Context) {
-        let was_running = self.watchdog.is_running();
-        if was_running {
-            self.watchdog.stop();
-        }
-
-        match crate::sys::cmd::spawn_detached_self("--watchdog") {
-            Ok(()) => {
-                self.minimized_to_tray = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                ctx.request_repaint();
-            }
-            Err(e) => {
-                if was_running {
-                    self.watchdog.start();
-                }
-                self.banner = Some((false, e.clone()));
-                self.push_session_log(format!("[Bandeja] ERRO: {e}"));
-            }
-        }
-    }
 }
 
 impl eframe::App for LowOsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
-
-        let is_minimized = self.minimized_to_tray
-            || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if self.watchdog.is_running() && self.tab == Tab::Watchdog && !is_minimized {
-            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
-        }
 
         // Left navigation sidebar
         egui::SidePanel::left("sidebar")
@@ -716,7 +682,6 @@ impl eframe::App for LowOsApp {
 
                 let nav_items = [
                     (Tab::Tweaks, "Melhorias Individuais"),
-                    (Tab::Watchdog, "Vigia de Afinidade"),
                     (Tab::Tools, "Ferramentas"),
                     (Tab::Apps, "Aplicativos"),
                     (Tab::IsoBuild, "Build de ISO"),
@@ -773,12 +738,7 @@ impl eframe::App for LowOsApp {
                         .on_hover_text("Abre o GitHub Issues já preenchido com diagnóstico técnico anônimo")
                         .clicked()
                     {
-                        let topo = self
-                            .watchdog
-                            .snapshot
-                            .lock()
-                            .map(|g| g.topology.clone())
-                            .unwrap_or_else(|_| crate::watchdog::win32::detect_cpu_topology());
+                        let topo = crate::sys::cpu::detect_cpu_topology();
                         let recent_errs: Vec<String> = self
                             .session_logs
                             .iter()
@@ -797,52 +757,6 @@ impl eframe::App for LowOsApp {
                         );
                         if let Err(e) = crate::links::open_url(&url) {
                             self.banner = Some((false, e));
-                        }
-                    }
-                    ui.add_space(4.0);
-                    let autostart_btn = if self.watchdog_task_installed {
-                        egui::Button::new("Autostart Windows: ATIVO")
-                            .fill(Color32::from_rgb(6, 78, 59))
-                            .min_size(egui::vec2(190.0, 28.0))
-                    } else {
-                        egui::Button::new("Iniciar com o Windows")
-                            .fill(Color32::from_rgb(14, 116, 144))
-                            .min_size(egui::vec2(190.0, 28.0))
-                    };
-                    if ui
-                        .add_enabled(self.elevated, autostart_btn)
-                        .on_hover_text(
-                            "Inicia o Vigia de Afinidade + ISLC Standby Auto-Purge na bandeja 8s após o logon (sem UAC).",
-                        )
-                        .on_disabled_hover_text(
-                            "Execute como Administrador para configurar a inicialização com o Windows.",
-                        )
-                        .clicked()
-                    {
-                        if self.watchdog_task_installed {
-                            match crate::watchdog::remove_autostart_task() {
-                                Ok(m) => {
-                                    self.watchdog_task_installed = false;
-                                    self.banner = Some((true, m.clone()));
-                                    self.push_session_log(m);
-                                }
-                                Err(e) => {
-                                    self.banner = Some((false, e.clone()));
-                                    self.push_session_log(e);
-                                }
-                            }
-                        } else {
-                            match crate::watchdog::enable_autostart_with_runtime(&mut self.watchdog) {
-                                Ok(m) => {
-                                    self.watchdog_task_installed = true;
-                                    self.banner = Some((true, m.clone()));
-                                    self.push_session_log(m);
-                                }
-                                Err(e) => {
-                                    self.banner = Some((false, e.clone()));
-                                    self.push_session_log(e);
-                                }
-                            }
                         }
                     }
                     ui.add_space(4.0);
@@ -889,23 +803,6 @@ impl eframe::App for LowOsApp {
                     }
                 }
 
-                ui.separator();
-                if self.watchdog.is_running() {
-                    badge(
-                        ui,
-                        "VIGIA RUST ON",
-                        Color32::from_rgb(34, 211, 238),
-                        Color32::from_rgb(22, 78, 99),
-                    );
-                } else {
-                    badge(
-                        ui,
-                        "VIGIA OFF",
-                        Color32::from_rgb(148, 163, 184),
-                        Color32::from_rgb(30, 41, 59),
-                    );
-                }
-
                 if let Some((ok, ref text)) = self.banner {
                     ui.separator();
                     let col = if ok {
@@ -922,7 +819,6 @@ impl eframe::App for LowOsApp {
         // Main central workspace
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Tweaks => tweaks_view::render(self, ui, ctx),
-            Tab::Watchdog => watchdog_view::render(self, ui, ctx),
             Tab::Tools => tools_view::render(self, ui, ctx),
             Tab::Apps => apps_view::render(self, ui, ctx),
             Tab::IsoBuild => iso_view::render(self, ui, ctx),
@@ -983,10 +879,6 @@ impl eframe::App for LowOsApp {
                 self.show_donate_modal = false;
             }
         }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.watchdog.stop();
     }
 }
 

@@ -58,7 +58,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 ui.label("Não foi possível ler o uso de memória RAM.");
                             }
                             ui.label(
-                                RichText::new("Útil principalmente em PCs com 16 GB de RAM ou jogos DX12 pesados. Você também pode ativar a limpeza automática na aba 'Vigia de Afinidade'.")
+                                RichText::new("Útil principalmente em PCs com 16 GB de RAM ou jogos DX12 pesados.")
                                     .small()
                                     .color(Color32::from_rgb(148, 163, 184)),
                             );

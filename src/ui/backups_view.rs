@@ -47,12 +47,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     let _ = std::fs::create_dir_all(p);
                 }
 
-                let snap = app
-                    .watchdog
-                    .snapshot
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let topo = crate::sys::cpu::detect_cpu_topology();
 
                 let mut applied = 0usize;
                 let mut partial = 0usize;
@@ -94,16 +89,11 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     Local::now().format("%d/%m/%Y %H:%M:%S")
                 ));
                 out.push(format!(
-                    "Admin: {} | Watchdog: {} | Threads: {} | Núcleos Físicos: {} | SMT: {}",
+                    "Admin: {} | Threads: {} | Núcleos Físicos: {} | SMT: {}",
                     if app.elevated { "SIM" } else { "NÃO" },
-                    if app.watchdog.is_running() { "ATIVO" } else { "INATIVO" },
-                    snap.topology.logical_count,
-                    snap.topology.physical_cores,
-                    if snap.topology.smt_enabled { "ON" } else { "OFF" }
-                ));
-                out.push(format!(
-                    "Máscaras Watchdog -> Jogo: 0x{:X} | Fundo: 0x{:X}",
-                    snap.topology.game_mask, snap.topology.background_mask
+                    topo.logical_count,
+                    topo.physical_cores,
+                    if topo.smt_enabled { "ON" } else { "OFF" }
                 ));
                 out.push(format!(
                     "Resumo ({} otimizações): Aplicadas={applied} | Parciais={partial} | Pendentes={pending} | N/A={na} | Backups={bk_count}",

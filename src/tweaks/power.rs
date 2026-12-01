@@ -608,7 +608,7 @@ impl Tweak for HybridCpuPcoreTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        if !crate::watchdog::win32::is_heterogeneous_cpu() {
+        if !crate::sys::cpu::is_heterogeneous_cpu() {
             return TweakStatus::NotApplicable(
                 "CPU homogênea (apenas para CPUs híbridas P+E cores)".into(),
             );
@@ -627,7 +627,7 @@ impl Tweak for HybridCpuPcoreTweak {
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        if !crate::watchdog::win32::is_heterogeneous_cpu() {
+        if !crate::sys::cpu::is_heterogeneous_cpu() {
             return Err("CPU homogênea: ajuste exclusivo para CPUs híbridas P+E cores.".into());
         }
         let (guid, _) = PowerPlanTweak::get_active_scheme_line()?;

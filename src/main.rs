@@ -5,11 +5,8 @@ mod sys;
 mod tools;
 mod tweaks;
 mod ui;
-mod watchdog;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use eframe::egui;
 
@@ -17,7 +14,6 @@ use crate::sys::backup::BackupStore;
 use crate::sys::elevation::is_elevated;
 use crate::tweaks::catalog::{build_catalog, validate_catalog};
 use crate::ui::LowOsApp;
-use crate::watchdog::WatchdogEngine;
 
 fn print_help() {
     println!("01LowOS — Software Modular em Rust");
@@ -30,7 +26,6 @@ fn print_help() {
     println!("  01LowOS.exe --reset-default <id> Restaura para o padrão do Windows sem backup");
     println!("  01LowOS.exe --self-test          Testa aplicar+reverter melhorias pendentes");
     println!("  01LowOS.exe --self-test-all      Inclui AppX e Optional Features no auto-teste");
-    println!("  01LowOS.exe --watchdog           Executa apenas o Vigia de Afinidade em segundo plano");
 }
 
 fn run_list() -> i32 {
@@ -106,44 +101,10 @@ fn run_apply_or_revert(id: &str, mode: u8) -> i32 {
     }
 }
 
-fn run_watchdog_headless() -> i32 {
-    unsafe {
-        windows_sys::Win32::System::Console::FreeConsole();
-    }
-    let mut engine = WatchdogEngine::new();
-    engine.start();
-    crate::sys::logger::append_log("[Watchdog] Iniciado em modo bandeja (--watchdog).");
-    let alive = Arc::new(AtomicBool::new(true));
-    let alive_cb = Arc::clone(&alive);
-    let _tray = crate::sys::tray::TrayIcon::new(
-        "01LowOS — Vigia + ISLC Ativo (Clique direito para abrir)",
-        Arc::new(move |action| match action {
-            crate::sys::tray::TrayAction::Restore => {
-                let _ = crate::sys::cmd::spawn_detached_self("--start-watchdog");
-                alive_cb.store(false, Ordering::SeqCst);
-            }
-            crate::sys::tray::TrayAction::Exit => {
-                alive_cb.store(false, Ordering::SeqCst);
-            }
-        }),
-    )
-    .ok();
-
-    while alive.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(400));
-    }
-    engine.stop();
-    crate::sys::logger::append_log("[Watchdog] Encerrado.");
-    0
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(String::as_str) {
-        if cmd == "--start-watchdog" {
-            // Fall through into GUI with Watchdog auto-started
-        } else {
-            let code = match cmd {
+        let code = match cmd {
             "--help" | "-h" => {
                 print_help();
                 0
@@ -191,7 +152,6 @@ fn main() {
                 println!("Relatório salvo em: {}", summary.report_path.display());
                 if summary.failed == 0 { 0 } else { 1 }
             }
-            "--watchdog" => run_watchdog_headless(),
             other => {
                 eprintln!("Argumento desconhecido: {other}");
                 print_help();
@@ -199,7 +159,6 @@ fn main() {
             }
         };
         std::process::exit(code);
-        }
     }
 
     unsafe {
