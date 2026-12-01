@@ -49,6 +49,12 @@ impl CpuTopology {
         };
         let background_mask = if logical <= 1 {
             1
+        } else if physical_cores >= 8 && logical >= 8 {
+            if smt_enabled && logical >= 16 {
+                0xFusize
+            } else {
+                0x3usize
+            }
         } else if smt_enabled && logical >= 4 {
             0x3usize
         } else {
@@ -191,7 +197,6 @@ pub struct ProcInfo {
     pub parent_pid: u32,
     pub name_stem: String,
     pub exe_path: Option<PathBuf>,
-    #[allow(dead_code)]
     pub session_id: u32,
 }
 
@@ -525,18 +530,23 @@ mod tests {
     fn cpu_topology_handles_smt_nosmt_hybrid_and_single_core() {
         let no_smt = CpuTopology::from_counts(8, 8);
         assert!(!no_smt.smt_enabled);
-        assert_eq!(no_smt.background_mask, 0x1);
-        assert_eq!(no_smt.game_mask, 0xFE);
+        assert_eq!(no_smt.background_mask, 0x3);
+        assert_eq!(no_smt.game_mask, 0xFC);
 
         let smt = CpuTopology::from_counts(16, 8);
         assert!(smt.smt_enabled);
-        assert_eq!(smt.background_mask, 0x3);
-        assert_eq!(smt.game_mask, 0xFFFC);
+        assert_eq!(smt.background_mask, 0xF);
+        assert_eq!(smt.game_mask, 0xFFF0);
 
         let hybrid = CpuTopology::from_counts(20, 14);
         assert!(hybrid.smt_enabled);
-        assert_eq!(hybrid.background_mask, 0x3);
-        assert_eq!(hybrid.game_mask, 0xFFFFC);
+        assert_eq!(hybrid.background_mask, 0xF);
+        assert_eq!(hybrid.game_mask, 0xFFFF0);
+
+        let six_core = CpuTopology::from_counts(6, 6);
+        assert!(!six_core.smt_enabled);
+        assert_eq!(six_core.background_mask, 0x1);
+        assert_eq!(six_core.game_mask, 0x3E);
 
         let single = CpuTopology::from_counts(1, 1);
         assert!(!single.smt_enabled);

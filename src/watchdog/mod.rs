@@ -54,12 +54,7 @@ pub const IDLE_BG: &[&str] = &[
 pub const BELOW_NORMAL_BG: &[&str] = &["EALocalHostSvc"];
 
 pub const PROTECTED_CORE0: &[&str] = &[
-    "csrss",
-    "winlogon",
-    "wininit",
-    "dwm",
     "fontdrvhost",
-    "sihost",
     "ctfmon",
     "TextInputHost",
     "LogonUI",
@@ -76,9 +71,6 @@ pub const PROTECTED_CORE0: &[&str] = &[
     "gameoverlayui",
     "gameoverlayui64",
     "SteamOverlayUI",
-    "ShellExperienceHost",
-    "StartMenuExperienceHost",
-    "SearchHost",
     "ApplicationFrameHost",
     "WUDFHost",
     "atieclxx",
@@ -93,45 +85,18 @@ pub const NEVER_TOUCH: &[&str] = &[
     "Registry",
     "MemCompression",
     "Secure System",
+    "dwm",
+    "csrss",
+    "winlogon",
+    "wininit",
+    "sihost",
+    "ShellExperienceHost",
+    "StartMenuExperienceHost",
     "vmmem",
     "vmwp",
     "vmcompute",
     "vmms",
     "audiodg",
-    "Spotify",
-    "voicemeeter",
-    "voicemeeterpro",
-    "voicemeeter8",
-    "voicemeeter8x64",
-    "obs64",
-    "obs32",
-    "Blitz",
-    "game-shim",
-    "PinManager",
-    "safe_x64_injector",
-    "safe_x64_injector_ui",
-    "safe_x86_injector",
-    "safe_x86_injector_ui",
-    "blitz-csgo-external",
-    "blitz_deadlock",
-    "aero-cs2-launcher",
-    "Overwolf",
-    "OverwolfBrowser",
-    "OverwolfHelper",
-    "OverwolfHelper64",
-    "Porofessor",
-    "Outplayed",
-    "Mobalytics",
-    "u.gg",
-    "OP.GG",
-    "Medal",
-    "MedalEncoder",
-    "RTSS",
-    "RTSSHooksLoader",
-    "RTSSHooksLoader64",
-    "MSIAfterburner",
-    "PresentMon",
-    "CapFrameX",
     "EAAntiCheat.GameService",
     "EAAntiCheat.GameServiceLauncher",
     "EasyAntiCheat",
@@ -324,6 +289,11 @@ pub fn classify_process(stem: &str) -> ProcRole {
 pub struct SavedProcState {
     pub affinity: usize,
     pub priority: ProcPriority,
+    pub changed_priority: bool,
+}
+
+pub fn should_skip_isolation_for_priority(pri: ProcPriority) -> bool {
+    pri == ProcPriority::Idle || pri.is_high_or_realtime()
 }
 
 #[derive(Debug, Clone)]
@@ -768,7 +738,7 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
 
             if gpu_confirmed {
                 for p in &procs {
-                    if p.pid <= 4 || p.pid == self_pid || game_ids.contains(&p.pid) {
+                    if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || game_ids.contains(&p.pid) {
                         continue;
                     }
                     if refused.contains(&p.pid) {
@@ -783,6 +753,35 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                         refused.insert(p.pid);
                         continue;
                     };
+
+                    if should_skip_isolation_for_priority(cur_pri) {
+                        if let Some(prev) = saved.remove(&p.pid) {
+                            if cur_aff != prev.affinity {
+                                let _ = set_process_affinity_and_priority(
+                                    p.pid,
+                                    Some(prev.affinity),
+                                    None,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let desired_pri = match role {
+                        ProcRole::IdleBg | ProcRole::BelowNormalBg
+                            if !cur_pri.is_high_or_realtime() =>
+                        {
+                            Some(ProcPriority::BelowNormal)
+                        }
+                        _ => None,
+                    };
+
+                    let set_aff = if cur_aff != topo.background_mask {
+                        Some(topo.background_mask)
+                    } else {
+                        None
+                    };
+                    let set_pri = desired_pri.filter(|&d| d != cur_pri);
 
                     if !saved.contains_key(&p.pid) {
                         let orig_aff = if cur_aff == topo.background_mask {
@@ -804,25 +803,14 @@ fn run_watchdog_loop(stop: Arc<AtomicBool>, snap: Arc<Mutex<WatchdogSnapshot>>) 
                             SavedProcState {
                                 affinity: orig_aff,
                                 priority: orig_pri,
+                                changed_priority: set_pri.is_some(),
                             },
                         );
-                    }
-
-                    let desired_pri = match role {
-                        ProcRole::IdleBg | ProcRole::BelowNormalBg
-                            if !cur_pri.is_high_or_realtime() =>
-                        {
-                            Some(ProcPriority::BelowNormal)
+                    } else if set_pri.is_some() {
+                        if let Some(entry) = saved.get_mut(&p.pid) {
+                            entry.changed_priority = true;
                         }
-                        _ => None,
-                    };
-
-                    let set_aff = if cur_aff != topo.background_mask {
-                        Some(topo.background_mask)
-                    } else {
-                        None
-                    };
-                    let set_pri = desired_pri.filter(|&d| d != cur_pri);
+                    }
 
                     if (set_aff.is_some() || set_pri.is_some())
                         && set_process_affinity_and_priority(p.pid, set_aff, set_pri).is_err()
@@ -914,7 +902,7 @@ fn restore_all_background(saved: &mut HashMap<u32, SavedProcState>, topo: &CpuTo
             } else {
                 None
             };
-            let target_pri = if cur_pri != state.priority {
+            let target_pri = if state.changed_priority && cur_pri != state.priority {
                 Some(state.priority)
             } else {
                 None
@@ -927,12 +915,12 @@ fn restore_all_background(saved: &mut HashMap<u32, SavedProcState>, topo: &CpuTo
     }
     let self_pid = std::process::id();
     for p in list_processes_fast() {
-        if p.pid <= 4 || p.pid == self_pid || matches_ci(NEVER_TOUCH, &p.name_stem) {
+        if p.pid <= 4 || p.pid == self_pid || p.session_id == 0 || matches_ci(NEVER_TOUCH, &p.name_stem) {
             continue;
         }
         if let Some((cur_aff, cur_pri)) = get_process_affinity_and_priority(p.pid) {
             if cur_aff == topo.background_mask {
-                let fix_pri = if cur_pri.is_low() {
+                let fix_pri = if cur_pri == ProcPriority::BelowNormal {
                     Some(ProcPriority::Normal)
                 } else {
                     None
@@ -1120,41 +1108,48 @@ mod tests {
     fn cpu_topology_masks_match_9800x3d_smt_off_and_on() {
         let off = CpuTopology::from_counts(8, 8);
         assert!(!off.smt_enabled);
-        assert_eq!(off.background_mask, 0x1);
-        assert_eq!(off.game_mask, 0xFE);
+        assert_eq!(off.background_mask, 0x3);
+        assert_eq!(off.game_mask, 0xFC);
         assert_eq!(off.all_mask, 0xFF);
 
         let on = CpuTopology::from_counts(16, 8);
         assert!(on.smt_enabled);
-        assert_eq!(on.background_mask, 0x3);
-        assert_eq!(on.game_mask, 0xFFFC);
+        assert_eq!(on.background_mask, 0xF);
+        assert_eq!(on.game_mask, 0xFFF0);
         assert_eq!(on.all_mask, 0xFFFF);
     }
 
     #[test]
     fn process_classification_protects_anticheat_vm_and_background_tiers() {
         assert_eq!(classify_process("vgc"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("vgm"), ProcRole::NeverTouch);
         assert_eq!(classify_process("EasyAntiCheat_EOS"), ProcRole::NeverTouch);
         assert_eq!(classify_process("vmwp"), ProcRole::NeverTouch);
         assert_eq!(classify_process("System"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("Spotify"), ProcRole::NeverTouch);
+        assert_eq!(classify_process("dwm"), ProcRole::NeverTouch);
         assert_eq!(classify_process("audiodg"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("Blitz"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("game-shim"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("Overwolf"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("RTSS"), ProcRole::NeverTouch);
-        assert_eq!(classify_process("vgm"), ProcRole::NeverTouch);
 
         assert_eq!(classify_process("steam"), ProcRole::Heir);
         assert_eq!(classify_process("Explorer"), ProcRole::Heir);
 
         assert_eq!(classify_process("Discord"), ProcRole::ProtectedCore0);
-        assert_eq!(classify_process("dwm"), ProcRole::ProtectedCore0);
         assert_eq!(classify_process("EALocalHostSvc"), ProcRole::BelowNormalBg);
         assert_eq!(classify_process("steamwebhelper"), ProcRole::IdleBg);
+        assert_eq!(classify_process("Blitz"), ProcRole::CommonOther);
+        assert_eq!(classify_process("Spotify"), ProcRole::CommonOther);
         assert_eq!(classify_process("chrome"), ProcRole::CommonOther);
         assert_eq!(classify_process("ExitLag"), ProcRole::NeverTouch);
         assert_eq!(classify_process("notepad"), ProcRole::CommonOther);
+    }
+
+    #[test]
+    fn idle_and_high_priority_processes_are_never_starved_on_bg_cores() {
+        assert!(should_skip_isolation_for_priority(ProcPriority::Idle));
+        assert!(should_skip_isolation_for_priority(ProcPriority::High));
+        assert!(should_skip_isolation_for_priority(ProcPriority::Realtime));
+        assert!(!should_skip_isolation_for_priority(ProcPriority::Normal));
+        assert!(!should_skip_isolation_for_priority(ProcPriority::BelowNormal));
+        assert!(!should_skip_isolation_for_priority(ProcPriority::AboveNormal));
     }
 
     #[test]

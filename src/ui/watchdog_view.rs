@@ -34,7 +34,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ));
                     ui.label(
                         RichText::new(format!(
-                            "Máscara de Jogo: 0x{:X}   |   Máscara de Fundo (Núcleo 0): 0x{:X}",
+                            "Máscara de Jogo: 0x{:X}   |   Máscara de Fundo: 0x{:X}",
                             snap.topology.game_mask, snap.topology.background_mask
                         ))
                         .monospace()
