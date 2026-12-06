@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar toolchain Rust (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # O código atual ainda não é rustfmt-limpo (centenas de trechos
+      # pré-existentes fora do padrão). Este passo roda em modo informativo
+      # até a limpeza de formatação ser feita; depois disso, remover o
+      # `continue-on-error` para ele virar obrigatório.
+      - name: cargo fmt --check (informativo por enquanto)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets
+
+      - name: cargo test
+        run: cargo test

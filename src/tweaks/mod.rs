@@ -106,11 +106,45 @@ pub struct TweakMeta {
     pub details: Vec<String>,
 }
 
+/// IDs de melhorias que DESLIGAM proteções do Windows (segurança, atualizações
+/// ou restauração do sistema). Aplicá-las pela UI exige uma confirmação extra
+/// explícita (ver `src/ui/`); a lista é pública para CLI/testes conferirem.
+/// - `sys.vbs_hvci_off`: desliga VBS/HVCI/Credential Guard
+/// - `sys.cpu_mitigations_off`: desliga mitigações Spectre/Meltdown
+/// - `sys.uac_never_notify`: UAC em "nunca notificar"
+/// - `sys.smartscreen_off` e `sys.phishing_store_smartscreen_off`: SmartScreen
+///   e a proteção avançada contra phishing
+/// - `bloat.wu_policies`: bloqueia o Windows Update automático
+/// - `bloat.telemetry_restore_wer`: desativa também o System Restore
+///   (DisableSR), removendo os pontos de restauração do próprio Windows
+pub const SECURITY_SENSITIVE_IDS: &[&str] = &[
+    "sys.vbs_hvci_off",
+    "sys.cpu_mitigations_off",
+    "sys.uac_never_notify",
+    "sys.smartscreen_off",
+    "sys.phishing_store_smartscreen_off",
+    "bloat.wu_policies",
+    "bloat.telemetry_restore_wer",
+];
+
+/// `true` se `id` está na lista de melhorias que desligam proteções.
+pub fn is_security_sensitive(id: &str) -> bool {
+    SECURITY_SENSITIVE_IDS.contains(&id)
+}
+
 pub trait Tweak: Send + Sync {
     fn meta(&self) -> &TweakMeta;
     fn check(&self) -> TweakStatus;
     fn apply(&self, backups: &BackupStore) -> Result<String, String>;
     fn revert(&self, backups: &BackupStore) -> Result<String, String>;
+
+    /// `Some(true)` quando as operações de aplicar são idênticas às de
+    /// "restaurar padrão" (aí o reset-default não restaura nada — em geral é
+    /// erro de catálogo). `None` quando o tipo não expõe as duas listas ou
+    /// não tem padrão definido. Só `RegistryTweak` sobrescreve.
+    fn apply_equals_default(&self) -> Option<bool> {
+        None
+    }
 
     fn can_reset_default(&self) -> bool {
         false

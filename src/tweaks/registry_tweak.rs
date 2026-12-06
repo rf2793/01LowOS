@@ -13,7 +13,7 @@ pub enum RegTarget {
     Delete,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegOp {
     pub hive: RegHive,
     pub subkey: String,
@@ -354,6 +354,14 @@ impl Tweak for RegistryTweak {
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
         Self::revert_backup_id(self.meta.id, backups)
+    }
+
+    fn apply_equals_default(&self) -> Option<bool> {
+        if self.default_ops.is_empty() {
+            None
+        } else {
+            Some(self.ops == self.default_ops)
+        }
     }
 
     fn can_reset_default(&self) -> bool {
