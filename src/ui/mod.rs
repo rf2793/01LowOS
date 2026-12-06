@@ -131,6 +131,16 @@ pub struct LowOsApp {
     pub confirm_clean_shaders: bool,
     pub confirm_clean_temp: bool,
 
+    /// Ponto de restauração do Windows: tentado uma única vez por sessão,
+    /// antes da primeira aplicação (ver `ensure_restore_point_once`).
+    pub restore_point_attempted: bool,
+    /// Confirmação extra pendente para melhorias que desligam proteções
+    /// (`SECURITY_SENSITIVE_IDS`): a aplicação individual ou em lote fica
+    /// guardada aqui até o usuário confirmar/cancelar na tela de Melhorias.
+    pub pending_sensitive_single: Option<Arc<dyn Tweak>>,
+    pub pending_sensitive_batch: Option<Vec<Arc<dyn Tweak>>>,
+    pub pending_sensitive_names: Vec<String>,
+
     pub tx: Sender<AppMsg>,
     pub rx: Receiver<AppMsg>,
 }
@@ -207,6 +217,10 @@ impl LowOsApp {
             tools_busy: false,
             confirm_clean_shaders: false,
             confirm_clean_temp: false,
+            restore_point_attempted: false,
+            pending_sensitive_single: None,
+            pending_sensitive_batch: None,
+            pending_sensitive_names: Vec::new(),
             tx,
             rx,
         };
@@ -260,7 +274,87 @@ impl LowOsApp {
         });
     }
 
+    /// Tenta criar o ponto de restauração do Windows uma única vez na
+    /// sessão, antes da primeira aplicação. Best-effort e em thread: a
+    /// falha NÃO bloqueia a aplicação (o backup interno de cada melhoria
+    /// continua sendo a rede principal); sucesso vai para o log da sessão
+    /// e falha aparece também como aviso no banner.
+    pub fn ensure_restore_point_once(&mut self) {
+        if self.restore_point_attempted {
+            return;
+        }
+        self.restore_point_attempted = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            match crate::sys::restore_point::try_create_restore_point() {
+                Ok(msg) => {
+                    let _ = tx.send(AppMsg::SelfTestLog(format!("[Ponto de restauração] {msg}")));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Banner {
+                        ok: false,
+                        text: format!(
+                            "Aviso: ponto de restauração não criado: {e} \
+                             A aplicação segue com o backup interno de cada melhoria."
+                        ),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Porta de entrada para aplicar UMA melhoria: se ela desliga proteções
+    /// do Windows (`SECURITY_SENSITIVE_IDS`), guarda o pedido e exige a
+    /// confirmação extra exibida em `tweaks_view`; senão aplica direto.
+    pub fn request_apply_tweak(&mut self, tweak: Arc<dyn Tweak>, ctx: &egui::Context) {
+        if crate::tweaks::is_security_sensitive(tweak.meta().id) {
+            self.pending_sensitive_names =
+                vec![format!("{} [{}]", tweak.meta().name, tweak.meta().id)];
+            self.pending_sensitive_single = Some(tweak);
+            self.pending_sensitive_batch = None;
+            return;
+        }
+        self.trigger_apply_tweak(tweak, ctx);
+    }
+
+    /// Porta de entrada para aplicar um LOTE: se qualquer item do lote
+    /// desliga proteções, guarda o lote inteiro e exige uma única
+    /// confirmação extra listando os itens sensíveis do lote.
+    pub fn request_batch_apply(&mut self, batch: Vec<Arc<dyn Tweak>>, ctx: &egui::Context) {
+        let sensitive_names: Vec<String> = batch
+            .iter()
+            .filter(|t| crate::tweaks::is_security_sensitive(t.meta().id))
+            .map(|t| format!("{} [{}]", t.meta().name, t.meta().id))
+            .collect();
+        if !sensitive_names.is_empty() {
+            self.pending_sensitive_names = sensitive_names;
+            self.pending_sensitive_batch = Some(batch);
+            self.pending_sensitive_single = None;
+            return;
+        }
+        self.trigger_batch_tweaks(batch, true, ctx);
+    }
+
+    /// Confirma a aplicação guardada por `request_apply_tweak` /
+    /// `request_batch_apply` e limpa o pedido pendente.
+    pub fn confirm_pending_sensitive(&mut self, ctx: &egui::Context) {
+        self.pending_sensitive_names.clear();
+        if let Some(tweak) = self.pending_sensitive_single.take() {
+            self.trigger_apply_tweak(tweak, ctx);
+        } else if let Some(batch) = self.pending_sensitive_batch.take() {
+            self.trigger_batch_tweaks(batch, true, ctx);
+        }
+    }
+
+    /// Cancela a aplicação guardada aguardando confirmação extra.
+    pub fn cancel_pending_sensitive(&mut self) {
+        self.pending_sensitive_names.clear();
+        self.pending_sensitive_single = None;
+        self.pending_sensitive_batch = None;
+    }
+
     pub fn trigger_apply_tweak(&mut self, tweak: Arc<dyn Tweak>, ctx: &egui::Context) {
+        self.ensure_restore_point_once();
         let id = tweak.meta().id.to_string();
         if self.busy_tweaks.contains(&id) {
             return;
@@ -341,6 +435,9 @@ impl LowOsApp {
         is_apply: bool,
         ctx: &egui::Context,
     ) {
+        if is_apply {
+            self.ensure_restore_point_once();
+        }
         let mut queue = Vec::new();
         for t in tweaks {
             let id = t.meta().id.to_string();

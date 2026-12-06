@@ -662,6 +662,20 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "MouseHoverTime", sz("400")),
             RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "MouseTrails", sz("0")),
             RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "MouseDelay", sz("0")),
+            // Curvas padrão do Windows, com os MESMOS bytes gravados no apply
+            // (o apply já usa as curvas padrão): incluí-las aqui deixa o
+            // reset-default completo e explícito, em vez de depender de o
+            // apply, por coincidência, não alterar esses dois valores.
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "SmoothMouseXCurve", RegValue::Binary(vec![
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x15,0x6e,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x40,0x01,0x00,0x00,0x00,0x00,0x00, 0x00,0x80,0x02,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x05,0x00,0x00,0x00,0x00,0x00,
+            ])),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "SmoothMouseYCurve", RegValue::Binary(vec![
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0xfd,0x11,0x01,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x24,0x04,0x00,0x00,0x00,0x00,0x00, 0x00,0xfc,0x12,0x00,0x00,0x00,0x00,0x00,
+                0x00,0xc0,0xbb,0x01,0x00,0x00,0x00,0x00,
+            ])),
         ],
     )));
 
@@ -1947,11 +1961,31 @@ pub fn revert_removed_tweaks_if_backed_up(
     (reverted, errors)
 }
 
+/// Melhorias em que aplicar == restaurar padrão DE PROPÓSITO: nos dois casos
+/// o "tweak" é justamente garantir o perfil padrão validado do Windows, e o
+/// reset-default existe para desfazer desvios de outros otimizadores.
+/// - `gpu.mmcss_games`: perfil MMCSS padrão validado (SystemResponsiveness=20,
+///   NetworkThrottlingIndex=10, Scheduling Category=Medium, Priority=2)
+/// - `sys.storage_trim_on`: garantir TRIM ativo (DisableDeleteNotify=0)
+///   Qualquer OUTRO RegistryTweak com apply idêntico ao padrão é erro de
+///   catálogo: o botão "Padrão Win" não restauraria nada.
+pub const APPLY_EQUALS_DEFAULT_ALLOWED: &[&str] = &["gpu.mmcss_games", "sys.storage_trim_on"];
+
 pub fn validate_catalog(catalog: &[Box<dyn Tweak>]) -> Result<(), String> {
     let mut ids = HashSet::new();
     for t in catalog {
         if !ids.insert(t.meta().id) {
             return Err(format!("ID duplicado no catálogo: {}", t.meta().id));
+        }
+        if t.apply_equals_default() == Some(true)
+            && !APPLY_EQUALS_DEFAULT_ALLOWED.contains(&t.meta().id)
+        {
+            return Err(format!(
+                "Melhoria {} tem operações de aplicar idênticas às de restaurar padrão; \
+                 o reset-default não restauraria nada (se for intencional, adicione o ID a \
+                 APPLY_EQUALS_DEFAULT_ALLOWED com a justificativa)",
+                t.meta().id
+            ));
         }
     }
     Ok(())
@@ -2125,6 +2159,38 @@ mod tests {
                 RiskLevel::High,
                 "Tweak de risco Alto não pode estar no Preset Seguro: {preset_id}"
             );
+        }
+    }
+
+    #[test]
+    fn security_sensitive_ids_exist_in_catalog() {
+        let cat = build_catalog();
+        let ids: HashSet<&str> = cat.iter().map(|t| t.meta().id).collect();
+        for &sensitive_id in crate::tweaks::SECURITY_SENSITIVE_IDS {
+            assert!(
+                ids.contains(sensitive_id),
+                "ID sensível de segurança ausente no catálogo: {sensitive_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_equals_default_only_for_allowlisted() {
+        let cat = build_catalog();
+        validate_catalog(&cat).unwrap();
+        for t in &cat {
+            if t.apply_equals_default() == Some(true) {
+                assert!(
+                    APPLY_EQUALS_DEFAULT_ALLOWED.contains(&t.meta().id),
+                    "apply == padrão fora da allowlist: {}",
+                    t.meta().id
+                );
+            }
+        }
+        // As duas exceções documentadas precisam continuar existindo e iguais.
+        for &allowed_id in APPLY_EQUALS_DEFAULT_ALLOWED {
+            let tw = cat.iter().find(|t| t.meta().id == allowed_id).unwrap();
+            assert_eq!(tw.apply_equals_default(), Some(true), "{allowed_id}");
         }
     }
 }

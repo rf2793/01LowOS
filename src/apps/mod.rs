@@ -30,28 +30,13 @@ pub struct AppEntry {
 }
 
 pub fn load_catalog() -> Result<Vec<AppEntry>, String> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("Aplicativos_01LowOS.json"));
-        }
-    }
-    candidates.push(PathBuf::from(r"assets\Aplicativos_01LowOS.json"));
-    candidates.push(PathBuf::from(r"Projeto_ISO_Definitiva\Aplicativos_01LowOS.json"));
-    candidates.push(PathBuf::from(
-        r"C:\01LowOS\Projeto_ISO_Definitiva\Aplicativos_01LowOS.json",
-    ));
-
-    for path in candidates {
-        if path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<AppEntry>>(&raw) {
-                    return Ok(parsed);
-                }
-            }
-        }
-    }
-
+    // SEGURANÇA: usa SOMENTE o catálogo embutido no executável (include_str!).
+    // Antes este carregador lia primeiro um JSON solto (pasta do exe, assets\,
+    // C:\01LowOS\...). Quem trocasse esse arquivo controlaria a URL de download
+    // E o SHA-256/assinante esperado de cada instalador, anulando por completo
+    // a verificação de confiança de `verify_file_trust` (o arquivo passaria a
+    // ser conferido contra o hash do próprio atacante). Catálogo externo só
+    // pode voltar se for assinado/verificado contra uma chave embutida.
     serde_json::from_str::<Vec<AppEntry>>(EMBEDDED_CATALOG)
         .map_err(|e| format!("Falha ao interpretar catálogo embutido: {e}"))
 }

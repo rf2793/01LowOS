@@ -85,6 +85,24 @@ fn run_apply_or_revert(id: &str, mode: u8) -> i32 {
         return 1;
     }
     let backups = BackupStore::default_store();
+    if mode == 0 {
+        // Best-effort: tenta um ponto de restauração do Windows antes de
+        // aplicar. Falha (inclusive a limitação de 1 ponto a cada 24h do
+        // próprio Windows) NÃO bloqueia a aplicação — o backup interno da
+        // melhoria continua sendo a rede principal — só fica registrada.
+        match crate::sys::restore_point::try_create_restore_point() {
+            Ok(msg) => {
+                crate::sys::logger::append_log(&format!("[CLI] Ponto de restauração: {msg}"));
+                println!("Ponto de restauração: {msg}");
+            }
+            Err(e) => {
+                crate::sys::logger::append_log(&format!(
+                    "[CLI] Ponto de restauração não criado: {e}"
+                ));
+                eprintln!("Aviso: ponto de restauração não criado: {e}");
+            }
+        }
+    }
     let res = match mode {
         0 => tweak.apply(&backups),
         1 => tweak.revert(&backups),

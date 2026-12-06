@@ -30,6 +30,45 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     );
     ui.add_space(8.0);
 
+    // Confirmação extra: melhorias que desligam proteções do Windows
+    // (SECURITY_SENSITIVE_IDS) só são aplicadas após esta confirmação
+    // explícita — individual ou uma única para o lote inteiro.
+    if app.pending_sensitive_single.is_some() || app.pending_sensitive_batch.is_some() {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(69, 26, 33))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 28, 28)))
+            .corner_radius(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Atenção: a aplicação abaixo DESLIGA proteções do Windows:")
+                        .strong()
+                        .color(Color32::from_rgb(254, 202, 202)),
+                );
+                for name in &app.pending_sensitive_names {
+                    ui.label(
+                        RichText::new(format!("• {name}")).color(Color32::from_rgb(254, 226, 226)),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancelar").clicked() {
+                        app.cancel_pending_sensitive();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Confirmar aplicação mesmo assim")
+                                .fill(Color32::from_rgb(185, 28, 28)),
+                        )
+                        .clicked()
+                    {
+                        app.confirm_pending_sensitive(ctx);
+                    }
+                });
+            });
+        ui.add_space(8.0);
+    }
+
     // Live progress summary bar
     {
         let mut applied = 0usize;
@@ -325,7 +364,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 })
                 .cloned()
                 .collect();
-            app.trigger_batch_tweaks(batch, true, ctx);
+            app.request_batch_apply(batch, ctx);
         }
 
         let sel_with_bk = app
@@ -637,7 +676,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             "Execute o 01LowOS como Administrador para aplicar este item."
                                         });
                                     if apply_btn.clicked() {
-                                        app.trigger_apply_tweak(tweak.clone(), ctx);
+                                        app.request_apply_tweak(tweak.clone(), ctx);
                                     }
 
                                     let is_open = app.expanded_details.contains(meta.id);
