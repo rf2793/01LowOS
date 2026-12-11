@@ -6194,14 +6194,375 @@ impl Tweak for SteamOverlayUipiCleanTweak {
             }
         }
 
-        Ok(format!(
-            "RUNASADMIN removido de {} executavel(is) de jogo/launcher (HKCU/HKLM/WOW6432Node).",
-            entries.len()
-        ))
+        Ok("RUNASADMIN removido de {} executavel(is) de jogo/launcher (HKCU/HKLM/WOW6432Node)."
+            .replace("{}", &entries.len().to_string()))
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
         RegistryTweak::revert_backup_id(self.meta.id, backups)
+    }
+}
+
+const DEFENDER_ADMX_REALTIME_POLICY_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
+const DEFENDER_ADMX_SPYNET_POLICY_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet";
+
+const DEFENDER_ADMX_POLICY_TARGETS: &[(&str, &str, u32)] = &[
+    (DEFENDER_ADMX_REALTIME_POLICY_KEY, "DisableRealtimeMonitoring", 1),
+    (DEFENDER_ADMX_REALTIME_POLICY_KEY, "DisableBehaviorMonitoring", 1),
+    (DEFENDER_ADMX_REALTIME_POLICY_KEY, "DisableOnAccessProtection", 1),
+    (DEFENDER_ADMX_REALTIME_POLICY_KEY, "DisableIOAVProtection", 1),
+    (DEFENDER_ADMX_REALTIME_POLICY_KEY, "DisableScanOnRealtimeEnable", 1),
+    (DEFENDER_ADMX_SPYNET_POLICY_KEY, "SpynetReporting", 0),
+];
+
+fn default_maps_reporting() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DefenderRealtimeBackup {
+    #[serde(default)]
+    disable_realtime_monitoring: bool,
+    #[serde(default)]
+    disable_behavior_monitoring: bool,
+    #[serde(default)]
+    disable_ioav_protection: bool,
+    #[serde(default)]
+    disable_script_scanning: bool,
+    #[serde(default)]
+    disable_archive_scanning: bool,
+    #[serde(default)]
+    disable_block_at_first_seen: bool,
+    #[serde(default)]
+    disable_removable_drive_scanning: bool,
+    #[serde(default)]
+    disable_scanning_network_files: bool,
+    #[serde(default)]
+    disable_intrusion_prevention_system: Option<bool>,
+    #[serde(default = "default_maps_reporting")]
+    maps_reporting: u8,
+    #[serde(default)]
+    policy_entries: Vec<RegSnapshotEntry>,
+}
+
+fn snapshot_defender_admx_policies() -> Result<Vec<RegSnapshotEntry>, String> {
+    let mut entries = Vec::with_capacity(DEFENDER_ADMX_POLICY_TARGETS.len());
+    for &(subkey, name, _) in DEFENDER_ADMX_POLICY_TARGETS {
+        let existing = read_value(RegHive::Hklm, subkey, name)?;
+        entries.push(RegSnapshotEntry {
+            hive: RegHive::Hklm,
+            subkey: subkey.to_string(),
+            name: name.to_string(),
+            existed: existing.is_some(),
+            value: existing,
+            use_backup_restore: false,
+        });
+    }
+    Ok(entries)
+}
+
+fn are_defender_admx_policies_applied() -> bool {
+    DEFENDER_ADMX_POLICY_TARGETS.iter().all(|&(subkey, name, target)| {
+        matches!(
+            read_value(RegHive::Hklm, subkey, name),
+            Ok(Some(RegValue::DWord(current))) if current == target
+        )
+    })
+}
+
+fn clear_defender_admx_policies() -> Result<(), String> {
+    for &(subkey, name, _) in DEFENDER_ADMX_POLICY_TARGETS {
+        delete_value(RegHive::Hklm, subkey, name)?;
+    }
+    Ok(())
+}
+
+fn restore_defender_admx_policies(entries: &[RegSnapshotEntry]) -> Result<(), String> {
+    if entries.is_empty() {
+        return clear_defender_admx_policies();
+    }
+    for entry in entries {
+        if entry.existed {
+            if let Some(value) = &entry.value {
+                write_value(entry.hive, &entry.subkey, &entry.name, value)?;
+            }
+        } else {
+            delete_value(entry.hive, &entry.subkey, &entry.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_defender_realtime_status(raw_output: &str, policy_persisted: bool) -> TweakStatus {
+    let trimmed = raw_output.trim();
+    if trimmed == "NO_DEFENDER" {
+        return TweakStatus::NotApplicable("Windows Defender não está ativo".into());
+    }
+    let Some((disabled_str, total_str)) = trimmed.split_once('/') else {
+        return TweakStatus::Error(format!("Resposta inesperada do Defender: {trimmed}"));
+    };
+    let disabled_count: usize = match disabled_str.parse() {
+        Ok(value) => value,
+        Err(_) => {
+            return TweakStatus::Error(format!("Resposta inesperada do Defender: {trimmed}"))
+        }
+    };
+    let total_count: usize = match total_str.parse() {
+        Ok(value) if value > 0 => value,
+        _ => return TweakStatus::Error(format!("Resposta inesperada do Defender: {trimmed}")),
+    };
+
+    let effective_disabled = disabled_count + usize::from(policy_persisted);
+    let effective_total = total_count + 1;
+
+    if effective_disabled >= effective_total {
+        TweakStatus::Applied
+    } else if effective_disabled == 0 {
+        TweakStatus::NotApplied
+    } else if disabled_count >= total_count && !policy_persisted {
+        TweakStatus::Partial("Motores off (falta política ADMX persistente)".into())
+    } else {
+        TweakStatus::Partial(format!(
+            "{effective_disabled}/{effective_total} motores/políticas desativados"
+        ))
+    }
+}
+
+fn format_defender_guard_error(guard_code: &str) -> Option<&'static str> {
+    match guard_code {
+        "GUARD_BOTH" => Some(
+            "Proteção em tempo real e Proteção contra adulterações estão ATIVAS. Desligue ambas em Segurança do Windows > Proteção contra vírus e ameaças > Gerenciar configurações e tente novamente (o 01LowOS nunca burla essas travas nem dispara falsos-positivos de antivírus).",
+        ),
+        "GUARD_TAMPER" => Some(
+            "Proteção contra adulterações (Tamper Protection) está ATIVA. Desligue manualmente em Segurança do Windows > Proteção contra vírus e ameaças > Gerenciar configurações e tente novamente.",
+        ),
+        "GUARD_REALTIME" => Some(
+            "Proteção em tempo real está ATIVA (o Defender bloqueia comandos Set-MpPreference enquanto ela estiver ligada). Desligue manualmente 'Proteção em tempo real' na Segurança do Windows > Gerenciar configurações e tente novamente.",
+        ),
+        _ => None,
+    }
+}
+
+pub struct DefenderRealtimeOffTweak {
+    meta: TweakMeta,
+}
+
+impl DefenderRealtimeOffTweak {
+    pub fn new() -> Self {
+        Self {
+            meta: TweakMeta {
+                id: "sys.defender_realtime_off",
+                name: "Windows Defender: Desativar Motores de Varredura e Nuvem (Opt-in / Risco Alto)",
+                category: Category::SystemKernel,
+                risk: RiskLevel::High,
+                requires_reboot: false,
+                requires_admin: true,
+                description: "Desativa os motores oficiais do Microsoft Defender via Set-MpPreference e grava as políticas oficiais ADMX (HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection e Spynet) para impedir que o Windows religue a Proteção em tempo real e o monitoramento comportamental após alguns minutos ou reinício. ATENÇÃO: deixa o PC sem antivírus ativo e requer desativar manualmente 'Proteção em tempo real' e 'Proteção contra adulterações' em Segurança do Windows > Gerenciar configurações antes de aplicar (o 01LowOS verifica ambas as travas e nunca burla Tamper Protection nem PPL). Alternativa segura: 'sys.defender_game_exclusions' + 'sys.defender_scan_throttle'.",
+                details: vec![
+                    "Pré-requisito oficial: desativar 'Proteção em tempo real' e 'Proteção contra adulterações' na Segurança do Windows".into(),
+                    "Verifica Get-MpComputerStatus (IsTamperProtected e RealTimeProtectionEnabled) antes de aplicar".into(),
+                    r"Políticas ADMX: HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection (DisableRealtimeMonitoring, DisableBehaviorMonitoring, DisableOnAccessProtection, DisableIOAVProtection, DisableScanOnRealtimeEnable = 1) e Spynet\SpynetReporting = 0".into(),
+                    "Set-MpPreference: DisableBehaviorMonitoring, DisableIOAVProtection, DisableScriptScanning, DisableArchiveScanning, DisableBlockAtFirstSeen, DisableScanningNetworkFiles, DisableRemovableDriveScanning = $true e MAPSReporting = Disabled".into(),
+                    "Reversão / Padrão Win: remove/restaura políticas ADMX primeiro e reativa todos os motores oficiais via Set-MpPreference".into(),
+                ],
+            },
+        }
+    }
+}
+
+impl Tweak for DefenderRealtimeOffTweak {
+    fn meta(&self) -> &TweakMeta {
+        &self.meta
+    }
+
+    fn check(&self) -> TweakStatus {
+        if !crate::sys::elevation::is_elevated() {
+            return TweakStatus::NotApplicable("Requer Admin para verificar".into());
+        }
+        let script = r#"
+$wd = Get-Service WinDefend -ErrorAction SilentlyContinue
+if (-not $wd -or $wd.Status -ne 'Running') { Write-Output 'NO_DEFENDER'; exit 0 }
+$pref = Get-MpPreference -ErrorAction Stop
+$status = Get-MpComputerStatus -ErrorAction SilentlyContinue
+$disabled = 0
+$total = 8
+$realtimeOff = [bool]$pref.DisableRealtimeMonitoring -or ($null -ne $status -and -not [bool]$status.RealTimeProtectionEnabled)
+if ($realtimeOff) { $disabled++ }
+if ([bool]$pref.DisableBehaviorMonitoring) { $disabled++ }
+if ([bool]$pref.DisableIOAVProtection) { $disabled++ }
+if ([bool]$pref.DisableScriptScanning) { $disabled++ }
+if ([bool]$pref.DisableArchiveScanning) { $disabled++ }
+if ([bool]$pref.DisableBlockAtFirstSeen) { $disabled++ }
+if ([bool]$pref.DisableScanningNetworkFiles) { $disabled++ }
+if ([int]$pref.MAPSReporting -eq 0) { $disabled++ }
+if ($null -ne $pref.DisableIntrusionPreventionSystem) {
+    $total++
+    if ([bool]$pref.DisableIntrusionPreventionSystem) { $disabled++ }
+}
+Write-Output "$disabled/$total"
+"#;
+        match run_powershell_checked(script) {
+            Ok(output) => {
+                parse_defender_realtime_status(&output.stdout, are_defender_admx_policies_applied())
+            }
+            Err(error) => TweakStatus::Error(error),
+        }
+    }
+
+    fn apply(&self, backups: &BackupStore) -> Result<String, String> {
+        let query = r#"
+$wd = Get-Service WinDefend -ErrorAction SilentlyContinue
+if (-not $wd -or $wd.Status -ne 'Running') { throw 'Windows Defender não está ativo neste sistema.' }
+$status = Get-MpComputerStatus -ErrorAction Stop
+$tamperOn = [bool]$status.IsTamperProtected
+$realtimeOn = [bool]$status.RealTimeProtectionEnabled
+if ($tamperOn -and $realtimeOn) { Write-Output 'GUARD_BOTH'; exit 0 }
+if ($tamperOn) { Write-Output 'GUARD_TAMPER'; exit 0 }
+if ($realtimeOn) { Write-Output 'GUARD_REALTIME'; exit 0 }
+$pref = Get-MpPreference -ErrorAction Stop
+$ipsVal = if ($null -ne $pref.DisableIntrusionPreventionSystem) { [bool]$pref.DisableIntrusionPreventionSystem } else { $null }
+[pscustomobject]@{
+    disable_realtime_monitoring         = [bool]$pref.DisableRealtimeMonitoring
+    disable_behavior_monitoring         = [bool]$pref.DisableBehaviorMonitoring
+    disable_ioav_protection             = [bool]$pref.DisableIOAVProtection
+    disable_script_scanning             = [bool]$pref.DisableScriptScanning
+    disable_archive_scanning            = [bool]$pref.DisableArchiveScanning
+    disable_block_at_first_seen         = [bool]$pref.DisableBlockAtFirstSeen
+    disable_removable_drive_scanning    = [bool]$pref.DisableRemovableDriveScanning
+    disable_scanning_network_files      = [bool]$pref.DisableScanningNetworkFiles
+    disable_intrusion_prevention_system = $ipsVal
+    maps_reporting                      = [int]$pref.MAPSReporting
+} | ConvertTo-Json -Compress
+"#;
+        let query_output = run_powershell_checked(query)?;
+        let trimmed = query_output.stdout.trim();
+        if let Some(guard_error) = format_defender_guard_error(trimmed) {
+            return Err(guard_error.into());
+        }
+        let mut current_backup: DefenderRealtimeBackup =
+            serde_json::from_str(trimmed).map_err(|error| error.to_string())?;
+        let policy_snapshot = snapshot_defender_admx_policies()?;
+        current_backup.policy_entries = policy_snapshot.clone();
+        let backup_json =
+            serde_json::to_value(&current_backup).map_err(|error| error.to_string())?;
+        let (created_backup, _) =
+            backups.save_or_merge_lists(self.meta.id, backup_json, |section, item| {
+                format!(
+                    "{section}|{}|{}|{}",
+                    item["hive"].as_str().unwrap_or(""),
+                    item["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                    item["name"].as_str().unwrap_or("").to_ascii_lowercase(),
+                )
+            })?;
+
+        // Grava as politicas oficiais ADMX (gpedit.msc) para impedir que o Windows 11
+        // reative automaticamente Real-Time Protection e Behavior Monitoring apos alguns minutos.
+        for &(subkey, name, target_value) in DEFENDER_ADMX_POLICY_TARGETS {
+            if let Err(write_error) =
+                write_value(RegHive::Hklm, subkey, name, &RegValue::DWord(target_value))
+            {
+                let _ = restore_defender_admx_policies(&policy_snapshot);
+                if created_backup {
+                    let _ = backups.remove(self.meta.id);
+                }
+                return Err(write_error);
+            }
+        }
+
+        // A Protecao em tempo real ja foi desativada manualmente pelo usuario na UI oficial
+        // da Seguranca do Windows; aplicamos somente os motores e protecoes em nuvem restantes.
+        let apply_script = r#"
+Set-MpPreference `
+    -DisableBehaviorMonitoring $true `
+    -DisableIOAVProtection $true `
+    -DisableScriptScanning $true `
+    -DisableArchiveScanning $true `
+    -DisableBlockAtFirstSeen $true `
+    -DisableRemovableDriveScanning $true `
+    -DisableScanningNetworkFiles $true `
+    -MAPSReporting Disabled `
+    -ErrorAction Stop
+$pref = Get-MpPreference -ErrorAction Stop
+if ($null -ne $pref.DisableIntrusionPreventionSystem) {
+    try { Set-MpPreference -DisableIntrusionPreventionSystem $true -ErrorAction Stop } catch {}
+}
+$verifyPref = Get-MpPreference -ErrorAction Stop
+$verifyStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
+$realtimeStillOn = ($null -ne $verifyStatus -and [bool]$verifyStatus.RealTimeProtectionEnabled) -and (-not [bool]$verifyPref.DisableRealtimeMonitoring)
+if ($realtimeStillOn -or -not [bool]$verifyPref.DisableBehaviorMonitoring -or -not [bool]$verifyPref.DisableIOAVProtection) {
+    throw 'O Windows manteve parte dos motores do Defender ativos (verifique se Proteção em tempo real e Proteção contra adulterações estão desligadas em Segurança do Windows).'
+}
+"#;
+        if let Err(apply_error) = run_powershell_checked(apply_script) {
+            let _ = restore_defender_admx_policies(&policy_snapshot);
+            if created_backup {
+                let _ = backups.remove(self.meta.id);
+            }
+            return Err(apply_error);
+        }
+        Ok("Motores, nuvem e políticas ADMX do Windows Defender desativados de forma persistente (reversível pelo backup).".into())
+    }
+
+    fn revert(&self, backups: &BackupStore) -> Result<String, String> {
+        let Some(record) = backups.load(self.meta.id)? else {
+            return Err("Nenhum backup do Windows Defender encontrado.".into());
+        };
+        let backup: DefenderRealtimeBackup =
+            serde_json::from_value(record.data).map_err(|error| error.to_string())?;
+        // Remove/restaura primeiro as politicas ADMX para que Set-MpPreference volte a ter efeito.
+        restore_defender_admx_policies(&backup.policy_entries)?;
+        let ps_bool = |flag: bool| if flag { "$true" } else { "$false" };
+        let ips_line = match backup.disable_intrusion_prevention_system {
+            Some(flag) => format!(
+                "\ntry {{ Set-MpPreference -DisableIntrusionPreventionSystem {} -ErrorAction Stop }} catch {{}}",
+                ps_bool(flag)
+            ),
+            None => String::new(),
+        };
+        // Reativa tambem DisableRealtimeMonitoring = $false porque o pre-requisito exigiu desligar
+        // a Protecao em tempo real manualmente antes da captura do backup.
+        let revert_script = format!(
+            "Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring {} -DisableIOAVProtection {} -DisableScriptScanning {} -DisableArchiveScanning {} -DisableBlockAtFirstSeen {} -DisableRemovableDriveScanning {} -DisableScanningNetworkFiles {} -MAPSReporting {} -ErrorAction Stop{ips_line}",
+            ps_bool(backup.disable_behavior_monitoring),
+            ps_bool(backup.disable_ioav_protection),
+            ps_bool(backup.disable_script_scanning),
+            ps_bool(backup.disable_archive_scanning),
+            ps_bool(backup.disable_block_at_first_seen),
+            ps_bool(backup.disable_removable_drive_scanning),
+            ps_bool(backup.disable_scanning_network_files),
+            backup.maps_reporting,
+        );
+        run_powershell_checked(&revert_script)?;
+        backups.remove(self.meta.id)?;
+        Ok("Políticas ADMX e motores do Windows Defender restaurados (reative também a 'Proteção contra adulterações' em Segurança do Windows se desejar).".into())
+    }
+
+    fn can_reset_default(&self) -> bool {
+        true
+    }
+
+    fn reset_to_default(&self) -> Result<String, String> {
+        clear_defender_admx_policies()?;
+        let reset_script = r#"
+Set-MpPreference `
+    -DisableRealtimeMonitoring $false `
+    -DisableBehaviorMonitoring $false `
+    -DisableIOAVProtection $false `
+    -DisableScriptScanning $false `
+    -DisableArchiveScanning $false `
+    -DisableBlockAtFirstSeen $false `
+    -DisableScanningNetworkFiles $false `
+    -MAPSReporting Advanced `
+    -ErrorAction Stop
+$pref = Get-MpPreference -ErrorAction SilentlyContinue
+if ($null -ne $pref -and $null -ne $pref.DisableIntrusionPreventionSystem) {
+    try { Set-MpPreference -DisableIntrusionPreventionSystem $false -ErrorAction Stop } catch {}
+}
+"#;
+        run_powershell_checked(reset_script)?;
+        Ok("Políticas ADMX limpas e motores/nuvem do Windows Defender reativados (padrão do Windows).".into())
     }
 }
 
@@ -6311,5 +6672,105 @@ mod tests {
             nic_backup.selective_suspend_entries[0].selective_suspend,
             "Enabled"
         );
+    }
+
+    #[test]
+    fn defender_realtime_status_parser_distinguishes_all_states() {
+        assert_eq!(
+            super::parse_defender_realtime_status("8/8", true),
+            crate::tweaks::TweakStatus::Applied
+        );
+        assert_eq!(
+            super::parse_defender_realtime_status("9/9", true),
+            crate::tweaks::TweakStatus::Applied
+        );
+        assert!(matches!(
+            super::parse_defender_realtime_status("8/8", false),
+            crate::tweaks::TweakStatus::Partial(_)
+        ));
+        assert_eq!(
+            super::parse_defender_realtime_status("0/8", false),
+            crate::tweaks::TweakStatus::NotApplied
+        );
+        assert!(matches!(
+            super::parse_defender_realtime_status("3/8", false),
+            crate::tweaks::TweakStatus::Partial(_)
+        ));
+        assert!(matches!(
+            super::parse_defender_realtime_status("NO_DEFENDER", false),
+            crate::tweaks::TweakStatus::NotApplicable(_)
+        ));
+
+        let parsed_backup: super::DefenderRealtimeBackup = serde_json::from_str(
+            r#"{"disable_realtime_monitoring":false,"disable_behavior_monitoring":false,"disable_ioav_protection":false,"disable_intrusion_prevention_system":null,"maps_reporting":2}"#,
+        )
+        .expect("deserializacao backup Defender legado sem policy_entries");
+        assert_eq!(parsed_backup.maps_reporting, 2);
+        assert_eq!(parsed_backup.disable_intrusion_prevention_system, None);
+        assert!(parsed_backup.policy_entries.is_empty());
+
+        assert!(super::format_defender_guard_error("GUARD_BOTH")
+            .unwrap()
+            .contains("tempo real"));
+        assert!(super::format_defender_guard_error("GUARD_TAMPER")
+            .unwrap()
+            .contains("Tamper Protection"));
+        assert!(super::format_defender_guard_error("GUARD_REALTIME")
+            .unwrap()
+            .contains("Proteção em tempo real"));
+        assert!(super::format_defender_guard_error("{\"ok\":true}").is_none());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "01lowos_defender_backup_merge_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let store = crate::sys::backup::BackupStore::with_dir(temp_dir.clone());
+        store
+            .save_if_absent(
+                "sys.defender_realtime_off",
+                serde_json::json!({
+                    "disable_realtime_monitoring": false,
+                    "disable_behavior_monitoring": false,
+                    "maps_reporting": 2
+                }),
+            )
+            .expect("salvar backup legado");
+        let incoming = serde_json::json!({
+            "disable_realtime_monitoring": true,
+            "disable_behavior_monitoring": true,
+            "maps_reporting": 0,
+            "policy_entries": [{
+                "hive": "Hklm",
+                "subkey": super::DEFENDER_ADMX_REALTIME_POLICY_KEY,
+                "name": "DisableRealtimeMonitoring",
+                "existed": false,
+                "value": null,
+                "use_backup_restore": false
+            }]
+        });
+        let (created_now, added) = store
+            .save_or_merge_lists("sys.defender_realtime_off", incoming, |section, item| {
+                format!(
+                    "{section}|{}|{}|{}",
+                    item["hive"].as_str().unwrap_or(""),
+                    item["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                    item["name"].as_str().unwrap_or("").to_ascii_lowercase(),
+                )
+            })
+            .expect("mesclar policy_entries");
+        assert!(!created_now);
+        assert_eq!(added, 1);
+        let merged_record = store
+            .load("sys.defender_realtime_off")
+            .expect("ler backup")
+            .expect("registro existe");
+        let merged: super::DefenderRealtimeBackup =
+            serde_json::from_value(merged_record.data).expect("parse backup mesclado");
+        assert_eq!(merged.maps_reporting, 2);
+        assert!(!merged.disable_behavior_monitoring);
+        assert_eq!(merged.policy_entries.len(), 1);
+        assert!(!merged.policy_entries[0].existed);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

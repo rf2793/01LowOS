@@ -124,6 +124,7 @@ pub const SECURITY_SENSITIVE_IDS: &[&str] = &[
     "sys.uac_never_notify",
     "sys.smartscreen_off",
     "sys.phishing_store_smartscreen_off",
+    "sys.defender_realtime_off",
     "bloat.wu_policies",
     "bloat.telemetry_restore_wer",
 ];
@@ -201,6 +202,7 @@ pub fn run_self_test<F: FnMut(&str)>(
                         | "power.hiberfil_off"
                         | "sys.reserved_storage_off"
                         | "sys.hypervisor_off"
+                        | "sys.defender_realtime_off"
                 ) =>
             {
                 Some("pesado (use --self-test-all)".into())

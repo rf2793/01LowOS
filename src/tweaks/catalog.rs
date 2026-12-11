@@ -4,8 +4,8 @@ use crate::sys::backup::BackupStore;
 use crate::sys::registry::{RegHive, RegValue};
 use crate::tweaks::advanced::{
     ActionCenterSsoTweak, AmdDeepSleepAspmOffTweak, AmdShaderCacheTweak, AmdUlpsOffTweak,
-    AudioEnhancementsTweak, BcdCleanTimersTweak, CloudflareDnsTweak, ConsumerAppxTweak, DefenderGameExclusionsTweak,
-    DefenderScanThrottleTweak, EdgeBackgroundTweak, EtwAutologgerTweak, FirewallOrphansTweak,
+    AudioEnhancementsTweak, BcdCleanTimersTweak, CloudflareDnsTweak, ConsumerAppxTweak,
+    DefenderGameExclusionsTweak, DefenderRealtimeOffTweak, DefenderScanThrottleTweak, EdgeBackgroundTweak, EtwAutologgerTweak, FirewallOrphansTweak,
     GpuNicMsiModeTweak, HdAudioIdleOffTweak, HypervisorOffTweak, LegacyHardwareIrqTweak,
     MemoryCompressionTweak, MmAgentPrelaunchTweak, NicPowerMgmtTweak, NvidiaDynamicPstateTweak,
     NvidiaTelemetryTweak, NvmeStorageMsiTweak, OptionalFeaturesTweak,
@@ -551,6 +551,7 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
 
     list.push(Box::new(DefenderGameExclusionsTweak::new()));
     list.push(Box::new(DefenderScanThrottleTweak::new()));
+    list.push(Box::new(DefenderRealtimeOffTweak::new()));
     list.push(Box::new(ReservedStorageOffTweak::new()));
 
     list.push(Box::new(RegistryTweak::with_defaults(

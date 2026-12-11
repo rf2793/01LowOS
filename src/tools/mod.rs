@@ -1167,6 +1167,125 @@ fn remove_fso_flag(existing: &str) -> Option<String> {
     }
 }
 
+const DEFENDER_ROOT_KEY: &str = r"SOFTWARE\Microsoft\Windows Defender";
+const DEFENDER_FEATURES_KEY: &str = r"SOFTWARE\Microsoft\Windows Defender\Features";
+const DEFENDER_REALTIME_KEY: &str = r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection";
+const DEFENDER_POLICY_REALTIME_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefenderGuardState {
+    pub service_running: bool,
+    pub tamper_protection_enabled: bool,
+    pub realtime_protection_enabled: bool,
+}
+
+impl DefenderGuardState {
+    pub fn blocks_disable_tweak(&self) -> bool {
+        self.service_running
+            && (self.tamper_protection_enabled || self.realtime_protection_enabled)
+    }
+}
+
+pub fn is_tamper_protection_dword_enabled(value: u32) -> bool {
+    (value & 1) != 0
+}
+
+/// Le o estado de "Protecao contra adulteracoes" (Tamper Protection) direto do registro
+/// (somente leitura, <0.1 ms, sem PowerShell). Valores impares (1, 5) indicam ativo; pares (0, 4) inativo.
+pub fn is_defender_tamper_protection_enabled() -> bool {
+    matches!(
+        crate::sys::registry::read_value(
+            crate::sys::registry::RegHive::Hklm,
+            DEFENDER_FEATURES_KEY,
+            "TamperProtection",
+        ),
+        Ok(Some(crate::sys::registry::RegValue::DWord(value)))
+            if is_tamper_protection_dword_enabled(value)
+    )
+}
+
+/// Leitura instantanea via registro das travas do Windows Defender para estado inicial da UI.
+pub fn read_defender_guard_state_fast() -> DefenderGuardState {
+    use crate::sys::registry::{read_value, RegHive, RegValue};
+
+    let service_running = !matches!(
+        read_value(RegHive::Hklm, DEFENDER_ROOT_KEY, "IsServiceRunning"),
+        Ok(Some(RegValue::DWord(0)))
+    );
+    if !service_running {
+        return DefenderGuardState {
+            service_running: false,
+            tamper_protection_enabled: false,
+            realtime_protection_enabled: false,
+        };
+    }
+
+    let tamper_protection_enabled = is_defender_tamper_protection_enabled();
+    let realtime_disabled_in_registry = matches!(
+        read_value(RegHive::Hklm, DEFENDER_REALTIME_KEY, "DisableRealtimeMonitoring"),
+        Ok(Some(RegValue::DWord(1)))
+    ) || matches!(
+        read_value(
+            RegHive::Hklm,
+            DEFENDER_POLICY_REALTIME_KEY,
+            "DisableRealtimeMonitoring",
+        ),
+        Ok(Some(RegValue::DWord(1)))
+    );
+
+    DefenderGuardState {
+        service_running: true,
+        tamper_protection_enabled,
+        realtime_protection_enabled: !realtime_disabled_in_registry,
+    }
+}
+
+pub fn parse_defender_guard_state_output(raw_output: &str) -> Option<DefenderGuardState> {
+    let trimmed = raw_output.trim();
+    let mut parts = trimmed.split('|');
+    let service_flag = parts.next()?.trim();
+    let tamper_flag = parts.next()?.trim();
+    let realtime_flag = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_flag = |flag: &str| match flag {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    Some(DefenderGuardState {
+        service_running: parse_flag(service_flag)?,
+        tamper_protection_enabled: parse_flag(tamper_flag)?,
+        realtime_protection_enabled: parse_flag(realtime_flag)?,
+    })
+}
+
+/// Consulta oficial via Get-MpComputerStatus (somente leitura, executada em thread de fundo)
+/// para refletir exatamente os interruptores de Seguranca do Windows.
+pub fn query_defender_guard_state_exact() -> DefenderGuardState {
+    let script = r#"
+$wd = Get-Service WinDefend -ErrorAction SilentlyContinue
+if (-not $wd -or $wd.Status -ne 'Running') { Write-Output '0|0|0'; exit 0 }
+$status = Get-MpComputerStatus -ErrorAction Stop
+$tamper = if ([bool]$status.IsTamperProtected) { 1 } else { 0 }
+$realtime = if ([bool]$status.RealTimeProtectionEnabled) { 1 } else { 0 }
+Write-Output "1|$tamper|$realtime"
+"#;
+    match crate::sys::cmd::run_powershell_checked(script) {
+        Ok(output) => parse_defender_guard_state_output(&output.stdout)
+            .unwrap_or_else(read_defender_guard_state_fast),
+        Err(_) => read_defender_guard_state_fast(),
+    }
+}
+
+/// Abre diretamente a tela "Configuracoes de protecao contra virus e ameacas" da Seguranca do Windows,
+/// onde o usuario pode desativar manualmente a "Protecao em tempo real" e a "Protecao contra adulteracoes".
+pub fn open_windows_defender_threat_settings() -> Result<(), String> {
+    crate::links::open_url("windowsdefender://threatsettings")
+}
+
 pub fn list_fso_disabled_exes() -> Vec<String> {
     use crate::sys::registry::{list_value_names, read_value, RegHive, RegValue};
     let mut list = Vec::new();
@@ -1348,6 +1467,35 @@ mod tests {
         assert!(!is_game_or_launcher_executable_path(
             r"C:\Program Files (x86)\AMD\Chipset_Software\QT_Dependencies\Setup.exe"
         ));
+    }
+
+    #[test]
+    fn tamper_protection_dword_classifier_matches_windows_values() {
+        assert!(is_tamper_protection_dword_enabled(1));
+        assert!(is_tamper_protection_dword_enabled(5));
+        assert!(!is_tamper_protection_dword_enabled(0));
+        assert!(!is_tamper_protection_dword_enabled(4));
+    }
+
+    #[test]
+    fn defender_guard_state_parser_and_blocking_logic_work() {
+        let both_on = parse_defender_guard_state_output("1|1|1").unwrap();
+        assert!(both_on.blocks_disable_tweak());
+
+        let only_realtime_on = parse_defender_guard_state_output("1|0|1").unwrap();
+        assert!(only_realtime_on.blocks_disable_tweak());
+
+        let only_tamper_on = parse_defender_guard_state_output("1|1|0").unwrap();
+        assert!(only_tamper_on.blocks_disable_tweak());
+
+        let ready = parse_defender_guard_state_output("1|0|0").unwrap();
+        assert!(!ready.blocks_disable_tweak());
+
+        let stopped = parse_defender_guard_state_output("0|0|0").unwrap();
+        assert!(!stopped.blocks_disable_tweak());
+
+        assert!(parse_defender_guard_state_output("invalid").is_none());
+        assert!(parse_defender_guard_state_output("1|0|2").is_none());
     }
 
     #[test]

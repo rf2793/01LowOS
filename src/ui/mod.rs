@@ -1,6 +1,8 @@
 pub mod apps_view;
 pub mod backups_view;
+pub mod dashboard_view;
 pub mod iso_view;
+pub mod theme;
 pub mod tools_view;
 pub mod tweaks_view;
 
@@ -23,17 +25,31 @@ use crate::tweaks::{Category, Tweak, TweakStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Dashboard,
     Tweaks,
     Tools,
     Apps,
-    IsoBuild,
     Backups,
+    IsoBuild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsSubTab {
+    GamesCompat,
+    MemoryStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupsSubTab {
+    SavedBackups,
+    SessionLogs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {
     All,
     Applied,
+    Partial,
     Pending,
     HasBackup,
 }
@@ -84,6 +100,10 @@ pub enum AppMsg {
         refresh_shaders: bool,
         refresh_temp: bool,
     },
+    DefenderGuardsChecked {
+        state: crate::tools::DefenderGuardState,
+        notify_user: bool,
+    },
 }
 
 pub struct LowOsApp {
@@ -108,6 +128,7 @@ pub struct LowOsApp {
     pub apps_installed: HashMap<String, bool>,
     pub apps_busy: bool,
     pub apps_cache_dir: String,
+    pub apps_search_query: String,
     pub apps_logs: Vec<String>,
 
     pub iso_state: IsoBuildState,
@@ -117,12 +138,16 @@ pub struct LowOsApp {
     pub iso_confirm_full: bool,
 
     pub backup_records: Vec<BackupRecord>,
+    pub backups_sub_tab: BackupsSubTab,
+    pub backups_search_query: String,
+    pub logs_only_errors: bool,
     pub confirm_revert_all: bool,
     pub self_test_busy: bool,
     pub session_logs: Vec<String>,
     pub banner: Option<(bool, String)>,
     pub show_donate_modal: bool,
 
+    pub tools_sub_tab: ToolsSubTab,
     pub cfg_exe_input: String,
     pub cfg_disabled_list: Vec<String>,
     pub fso_exe_input: String,
@@ -136,6 +161,8 @@ pub struct LowOsApp {
     pub cached_gaming_health: Vec<crate::tools::HealthItem>,
     pub cached_runtime_alerts: Vec<crate::tools::RuntimePerformanceAlert>,
     pub cached_runasadmin_entries: Vec<crate::tools::GameRunAsAdminEntry>,
+    pub cached_defender_guards: crate::tools::DefenderGuardState,
+    pub defender_guards_checking: bool,
     pub cached_ram_info: Option<crate::sys::memory::RamSnapshot>,
     pub last_tools_diagnostics_refresh: Option<Instant>,
 
@@ -150,7 +177,7 @@ pub struct LowOsApp {
 
 impl LowOsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_theme(&cc.egui_ctx);
+        theme::configure_theme(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let catalog: Vec<Arc<dyn Tweak>> = build_catalog().into_iter().map(Arc::from).collect();
         let apps = load_catalog().unwrap_or_default();
@@ -177,7 +204,7 @@ impl LowOsApp {
         );
         crate::sys::logger::append_log(&init_msg);
         let mut app = Self {
-            tab: Tab::Tweaks,
+            tab: Tab::Dashboard,
             elevated,
             catalog,
             backups,
@@ -195,6 +222,7 @@ impl LowOsApp {
             apps_installed: HashMap::new(),
             apps_busy: false,
             apps_cache_dir: r"C:\ISO_Apps".to_string(),
+            apps_search_query: String::new(),
             apps_logs: Vec::new(),
             iso_state: inspect_iso_state(),
             iso_logs: Vec::new(),
@@ -202,6 +230,9 @@ impl LowOsApp {
             iso_phases_input: "05,06".to_string(),
             iso_confirm_full: false,
             backup_records: Vec::new(),
+            backups_sub_tab: BackupsSubTab::SavedBackups,
+            backups_search_query: String::new(),
+            logs_only_errors: false,
             confirm_revert_all: false,
             self_test_busy: false,
             session_logs: vec![format!(
@@ -211,6 +242,7 @@ impl LowOsApp {
             )],
             banner: None,
             show_donate_modal: false,
+            tools_sub_tab: ToolsSubTab::GamesCompat,
             cfg_exe_input: String::new(),
             cfg_disabled_list: Vec::new(),
             fso_exe_input: String::new(),
@@ -224,6 +256,8 @@ impl LowOsApp {
             cached_gaming_health: Vec::new(),
             cached_runtime_alerts: Vec::new(),
             cached_runasadmin_entries: Vec::new(),
+            cached_defender_guards: crate::tools::read_defender_guard_state_fast(),
+            defender_guards_checking: false,
             cached_ram_info: None,
             last_tools_diagnostics_refresh: None,
             restore_point_gate: Arc::new(Mutex::new(false)),
@@ -239,10 +273,31 @@ impl LowOsApp {
         app.trigger_check_apps(&cc.egui_ctx);
         app.trigger_scan_shaders(&cc.egui_ctx);
         app.trigger_scan_temp(&cc.egui_ctx);
+        app.trigger_refresh_defender_guards(&cc.egui_ctx, false);
         if elevated {
             app.trigger_startup_migrations(&cc.egui_ctx);
         }
         app
+    }
+
+    pub fn select_safe_gaming_preset(&mut self) {
+        self.selected_tweaks.clear();
+        for &id in crate::tweaks::catalog::SAFE_GAMING_PRESET {
+            let is_na = matches!(
+                self.statuses.get(id),
+                Some(TweakStatus::NotApplicable(_))
+            );
+            if !is_na && self.catalog.iter().any(|tweak| tweak.meta().id == id) {
+                self.selected_tweaks.insert(id.to_string());
+            }
+        }
+        self.banner = Some((
+            true,
+            format!(
+                "Preset Jogos Seguro selecionado ({} itens aplicáveis).",
+                self.selected_tweaks.len()
+            ),
+        ));
     }
 
     pub fn refresh_tools_diagnostics_if_stale(&mut self, force_refresh: bool) {
@@ -257,6 +312,20 @@ impl LowOsApp {
             self.cached_ram_info = crate::sys::memory::query_ram();
             self.last_tools_diagnostics_refresh = Some(Instant::now());
         }
+    }
+
+    pub fn trigger_refresh_defender_guards(&mut self, ctx: &egui::Context, notify_user: bool) {
+        if self.defender_guards_checking {
+            return;
+        }
+        self.defender_guards_checking = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let state = crate::tools::query_defender_guard_state_exact();
+            let _ = tx.send(AppMsg::DefenderGuardsChecked { state, notify_user });
+            ctx.request_repaint();
+        });
     }
 
     pub fn push_session_log(&mut self, msg: String) {
@@ -354,15 +423,36 @@ impl LowOsApp {
         repaint_context.request_repaint();
     }
 
+    pub fn pending_sensitive_includes_defender_off(&self) -> bool {
+        if let Some(single) = &self.pending_sensitive_single {
+            if single.meta().id == "sys.defender_realtime_off" {
+                return true;
+            }
+        }
+        if let Some(batch) = &self.pending_sensitive_batch {
+            if batch
+                .iter()
+                .any(|tweak| tweak.meta().id == "sys.defender_realtime_off")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Porta de entrada para aplicar UMA melhoria: se ela desliga proteções
     /// do Windows (`SECURITY_SENSITIVE_IDS`), guarda o pedido e exige a
     /// confirmação extra exibida em `tweaks_view`; senão aplica direto.
     pub fn request_apply_tweak(&mut self, tweak: Arc<dyn Tweak>, ctx: &egui::Context) {
         if crate::tweaks::is_security_sensitive(tweak.meta().id) {
+            let is_defender = tweak.meta().id == "sys.defender_realtime_off";
             self.pending_sensitive_names =
                 vec![format!("{} [{}]", tweak.meta().name, tweak.meta().id)];
             self.pending_sensitive_single = Some(tweak);
             self.pending_sensitive_batch = None;
+            if is_defender {
+                self.trigger_refresh_defender_guards(ctx, false);
+            }
             return;
         }
         self.trigger_apply_tweak(tweak, ctx);
@@ -378,9 +468,15 @@ impl LowOsApp {
             .map(|t| format!("{} [{}]", t.meta().name, t.meta().id))
             .collect();
         if !sensitive_names.is_empty() {
+            let includes_defender = batch
+                .iter()
+                .any(|tweak| tweak.meta().id == "sys.defender_realtime_off");
             self.pending_sensitive_names = sensitive_names;
             self.pending_sensitive_batch = Some(batch);
             self.pending_sensitive_single = None;
+            if includes_defender {
+                self.trigger_refresh_defender_guards(ctx, false);
+            }
             return;
         }
         self.trigger_batch_tweaks(batch, true, ctx);
@@ -729,6 +825,9 @@ if ($null -ne $t) {
                         }
                     }
                     self.trigger_refresh_backups(ctx);
+                    if id == "sys.defender_realtime_off" {
+                        self.trigger_refresh_defender_guards(ctx, false);
+                    }
                 }
                 AppMsg::CheckAllFinished => {
                     self.checking_all = false;
@@ -805,6 +904,7 @@ if ($null -ne $t) {
                     ));
                     self.trigger_check_all(ctx);
                     self.trigger_refresh_backups(ctx);
+                    self.trigger_refresh_defender_guards(ctx, false);
                 }
                 AppMsg::Banner { ok, text } => {
                     self.banner = Some((ok, text.clone()));
@@ -839,6 +939,40 @@ if ($null -ne $t) {
                         self.trigger_scan_temp(ctx);
                     }
                 }
+                AppMsg::DefenderGuardsChecked { state, notify_user } => {
+                    self.defender_guards_checking = false;
+                    self.cached_defender_guards = state;
+                    if notify_user {
+                        let (ok, message) = if !state.blocks_disable_tweak() {
+                            (
+                                true,
+                                "Travas do Defender desativadas — pronto para aplicar os motores restantes."
+                                    .to_string(),
+                            )
+                        } else if state.tamper_protection_enabled
+                            && state.realtime_protection_enabled
+                        {
+                            (
+                                false,
+                                "Ainda estão ATIVAS na Segurança do Windows: 'Proteção em tempo real' e 'Proteção contra adulterações'."
+                                    .to_string(),
+                            )
+                        } else if state.tamper_protection_enabled {
+                            (
+                                false,
+                                "'Proteção contra adulterações' ainda está ATIVA na Segurança do Windows."
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                false,
+                                "'Proteção em tempo real' ainda está ATIVA na Segurança do Windows (desligue-a na mesma tela para evitar bloqueio do Defender)."
+                                    .to_string(),
+                            )
+                        };
+                        self.banner = Some((ok, message));
+                    }
+                }
             }
         }
     }
@@ -849,165 +983,385 @@ impl eframe::App for LowOsApp {
         self.drain_messages(ctx);
 
         // Left navigation sidebar
+        let applied_total = self
+            .statuses
+            .values()
+            .filter(|status| matches!(status, TweakStatus::Applied))
+            .count();
+        let not_applicable_total = self
+            .statuses
+            .values()
+            .filter(|status| matches!(status, TweakStatus::NotApplicable(_)))
+            .count();
+        let applicable_total = self.catalog.len().saturating_sub(not_applicable_total);
+        let backups_total = self.backup_flags.values().filter(|&&flag| flag).count();
+        let apps_installed_total = self.apps_installed.values().filter(|&&flag| flag).count();
+        let overlay_alert_count = self.cached_runasadmin_entries.len();
+
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(215.0)
+            .exact_width(226.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(12.0);
-                ui.heading(RichText::new("01LowOS").color(Color32::from_rgb(34, 211, 238)).strong());
+                // Brand block
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("01LowOS")
+                            .size(20.0)
+                            .strong()
+                            .color(theme::ACCENT_CYAN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::pill_badge(
+                            ui,
+                            concat!("v", env!("CARGO_PKG_VERSION")),
+                            theme::TEXT_MUTED,
+                            theme::BG_SURFACE_DEEP,
+                        );
+                    });
+                });
                 ui.label(
-                    RichText::new("Suite Modular em Rust")
-                        .small()
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new("Otimizador Modular para Jogos")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
                 );
                 ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                let nav_items = [
-                    (Tab::Tweaks, "Melhorias Individuais"),
-                    (Tab::Tools, "Ferramentas"),
-                    (Tab::Apps, "Aplicativos"),
-                    (Tab::IsoBuild, "Build de ISO"),
-                    (Tab::Backups, "Backups & Logs"),
-                ];
+                // Primary navigation group
+                theme::sidebar_group_label(ui, "PRINCIPAL");
+                ui.add_space(6.0);
 
-                for (tab, label) in nav_items {
-                    let selected = self.tab == tab;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(14.0)
-                            .color(if selected {
-                                Color32::from_rgb(15, 23, 42)
-                            } else {
-                                Color32::from_rgb(226, 232, 240)
-                            }),
-                    )
-                    .fill(if selected {
-                        Color32::from_rgb(34, 211, 238)
-                    } else {
-                        Color32::from_rgb(23, 30, 41)
-                    })
-                    .min_size(egui::vec2(190.0, 34.0));
+                if render_sidebar_nav_item(
+                    ui,
+                    "Visão Geral",
+                    None,
+                    self.tab == Tab::Dashboard,
+                    false,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Dashboard;
+                }
+                ui.add_space(3.0);
 
-                    if ui.add(btn).clicked() {
-                        self.tab = tab;
-                    }
-                    ui.add_space(4.0);
+                if render_sidebar_nav_item(
+                    ui,
+                    "Otimizações",
+                    Some(&format!("{applied_total}/{applicable_total}")),
+                    self.tab == Tab::Tweaks,
+                    false,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Tweaks;
+                }
+                ui.add_space(3.0);
+
+                let tools_badge = if overlay_alert_count > 0 {
+                    Some(format!("{overlay_alert_count}!"))
+                } else {
+                    None
+                };
+                if render_sidebar_nav_item(
+                    ui,
+                    "Ferramentas",
+                    tools_badge.as_deref(),
+                    self.tab == Tab::Tools,
+                    overlay_alert_count > 0,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Tools;
+                }
+                ui.add_space(3.0);
+
+                if render_sidebar_nav_item(
+                    ui,
+                    "Aplicativos",
+                    Some(&format!("{apps_installed_total}/{}", self.apps.len())),
+                    self.tab == Tab::Apps,
+                    false,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Apps;
                 }
 
+                ui.add_space(14.0);
+                theme::sidebar_group_label(ui, "SISTEMA");
+                ui.add_space(6.0);
+
+                if render_sidebar_nav_item(
+                    ui,
+                    "Backups & Logs",
+                    Some(&backups_total.to_string()),
+                    self.tab == Tab::Backups,
+                    false,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Backups;
+                }
+                ui.add_space(3.0);
+
+                if render_sidebar_nav_item(
+                    ui,
+                    "Build de ISO",
+                    None,
+                    self.tab == Tab::IsoBuild,
+                    false,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::IsoBuild;
+                }
+
+                // Sidebar footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(8.0);
-                    let applied = self
-                        .statuses
-                        .values()
-                        .filter(|s| matches!(s, TweakStatus::Applied))
-                        .count();
-                    let backups_n = self.backup_flags.values().filter(|&&v| v).count();
-                    ui.label(
-                        RichText::new(format!(
-                            "Aplicadas: {applied}/{}\nBackups ativos: {backups_n}",
-                            self.catalog.len()
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(148, 163, 184)),
-                    );
-                    ui.separator();
-                    if ui
-                        .add(
-                            egui::Button::new("Reportar Problema")
-                                .fill(Color32::from_rgb(30, 41, 59))
-                                .min_size(egui::vec2(190.0, 28.0)),
-                        )
-                        .on_hover_text("Abre o GitHub Issues já preenchido com diagnóstico técnico anônimo")
-                        .clicked()
-                    {
-                        let topo = crate::sys::cpu::detect_cpu_topology();
-                        let recent_errs: Vec<String> = self
-                            .session_logs
-                            .iter()
-                            .rev()
-                            .filter(|l| l.contains("ERRO") || l.contains("FALHA"))
-                            .take(5)
-                            .cloned()
-                            .collect();
-                        let url = crate::links::build_bug_report_url(
-                            env!("CARGO_PKG_VERSION"),
-                            self.elevated,
-                            topo.logical_count,
-                            topo.physical_cores,
-                            topo.smt_enabled,
-                            &recent_errs,
-                        );
-                        if let Err(e) = crate::links::open_url(&url) {
-                            self.banner = Some((false, e));
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let half = (ui.available_width() - 6.0) * 0.5;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Apoiar").size(12.0).color(Color32::WHITE),
+                                )
+                                .fill(theme::SUCCESS_BTN)
+                                .min_size(egui::vec2(half, 28.0)),
+                            )
+                            .on_hover_text("O 01LowOS é 100% gratuito e open-source. Apoie o projeto!")
+                            .clicked()
+                        {
+                            self.show_donate_modal = true;
                         }
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new("Apoiar / Doar")
-                                .fill(Color32::from_rgb(17, 66, 50))
-                                .min_size(egui::vec2(190.0, 28.0)),
-                        )
-                        .on_hover_text("O 01LowOS é 100% gratuito e open-source. Apoie o projeto!")
-                        .clicked()
-                    {
-                        self.show_donate_modal = true;
-                    }
-                    ui.add_space(4.0);
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Bug / Issue").size(12.0))
+                                    .fill(theme::BG_SURFACE_ALT)
+                                    .min_size(egui::vec2(half, 28.0)),
+                            )
+                            .on_hover_text("Abre o GitHub Issues com diagnóstico técnico anônimo")
+                            .clicked()
+                        {
+                            let topo = crate::sys::cpu::detect_cpu_topology();
+                            let recent_errs: Vec<String> = self
+                                .session_logs
+                                .iter()
+                                .rev()
+                                .filter(|line| line.contains("ERRO") || line.contains("FALHA"))
+                                .take(5)
+                                .cloned()
+                                .collect();
+                            let url = crate::links::build_bug_report_url(
+                                env!("CARGO_PKG_VERSION"),
+                                self.elevated,
+                                topo.logical_count,
+                                topo.physical_cores,
+                                topo.smt_enabled,
+                                &recent_errs,
+                            );
+                            if let Err(error) = crate::links::open_url(&url) {
+                                self.banner = Some((false, error));
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    let fraction = if applicable_total > 0 {
+                        applied_total as f32 / applicable_total as f32
+                    } else {
+                        0.0
+                    };
+                    theme::inset_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Progresso")
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}%",
+                                            (fraction * 100.0).round() as usize
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme::SUCCESS_FG),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_height(5.0)
+                                .fill(theme::SUCCESS_FG)
+                                .animate(self.checking_all || !self.busy_tweaks.is_empty()),
+                        );
+                    });
                 });
             });
 
-        // Top header bar
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if self.elevated {
-                    badge(
-                        ui,
-                        "ADMIN ATIVO",
-                        Color32::from_rgb(16, 185, 129),
-                        Color32::from_rgb(6, 78, 59),
-                    );
-                } else {
-                    badge(
-                        ui,
-                        "SEM ELEVAÇÃO (UAC)",
-                        Color32::from_rgb(245, 158, 11),
-                        Color32::from_rgb(120, 53, 15),
-                    );
-                    if ui.button("Reiniciar como Administrador").clicked() {
-                        match relaunch_elevated() {
-                            Ok(()) => std::process::exit(0),
-                            Err(e) => {
-                                self.banner = Some((false, e));
-                            }
-                        }
-                    }
-                }
+        // Clean top header bar
+        let (page_title, page_subtitle) = match self.tab {
+            Tab::Dashboard => (
+                "Visão Geral",
+                "Resumo de saúde gamer, alertas em tempo real e progresso por categoria",
+            ),
+            Tab::Tweaks => (
+                "Otimizações Individuais",
+                "Gerencie, aplique ou reverta cada ajuste com snapshot independente",
+            ),
+            Tab::Tools => (
+                "Ferramentas & Manutenção",
+                "Compatibilidade de jogos (UIPI/FSO/CFG), limpeza de RAM, shaders e ReTrim NVMe",
+            ),
+            Tab::Apps => (
+                "Gerenciador de Aplicativos",
+                "Catálogo oficial verificado por assinatura Authenticode ou SHA-256",
+            ),
+            Tab::Backups => (
+                "Backups & Logs",
+                "Snapshots individuais de reversão, relatório do sistema e auto-teste",
+            ),
+            Tab::IsoBuild => (
+                "Build de ISO",
+                "Orquestrador local do pipeline Projeto_ISO_Definitiva (fases 01–08)",
+            ),
+        };
 
-                if let Some((ok, ref text)) = self.banner {
-                    ui.separator();
-                    let col = if ok {
-                        Color32::from_rgb(52, 211, 153)
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_BASE)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        theme::section_title(ui, page_title, page_subtitle);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !self.checking_all,
+                                egui::Button::new(if self.checking_all {
+                                    "Verificando..."
+                                } else {
+                                    "Reverificar tudo"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_check_all(ctx);
+                        }
+
+                        if self.elevated {
+                            theme::pill_badge(
+                                ui,
+                                "ADMIN ATIVO",
+                                theme::SUCCESS_FG,
+                                theme::SUCCESS_BG,
+                            );
+                        } else {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Reiniciar como Admin")
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::WARNING_BTN),
+                                )
+                                .clicked()
+                            {
+                                match relaunch_elevated() {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(error) => self.banner = Some((false, error)),
+                                }
+                            }
+                            theme::pill_badge(
+                                ui,
+                                "SEM ADMIN",
+                                theme::WARNING_FG,
+                                theme::WARNING_BG,
+                            );
+                        }
+
+                        if !self.busy_tweaks.is_empty() {
+                            theme::pill_badge(
+                                ui,
+                                &format!("Executando {} tarefa(s)...", self.busy_tweaks.len()),
+                                theme::ACCENT_CYAN,
+                                theme::ACCENT_CYAN_SOFT_BG,
+                            );
+                        }
+                    });
+                });
+
+                if let Some((ok, text)) = self.banner.clone() {
+                    ui.add_space(8.0);
+                    let (fg, bg) = if ok {
+                        (theme::SUCCESS_FG, theme::SUCCESS_BG)
                     } else {
-                        Color32::from_rgb(251, 113, 133)
+                        (theme::DANGER_FG, theme::DANGER_BG)
                     };
-                    ui.label(RichText::new(text).color(col).small());
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, fg.linear_multiply(0.55)))
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&text).size(12.0).color(fg));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×").strong().color(fg),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.banner = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
                 }
             });
-            ui.add_space(4.0);
-        });
 
         // Main central workspace
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Tweaks => tweaks_view::render(self, ui, ctx),
-            Tab::Tools => tools_view::render(self, ui, ctx),
-            Tab::Apps => apps_view::render(self, ui, ctx),
-            Tab::IsoBuild => iso_view::render(self, ui, ctx),
-            Tab::Backups => backups_view::render(self, ui, ctx),
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_BASE)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| match self.tab {
+                Tab::Dashboard => dashboard_view::render(self, ui, ctx),
+                Tab::Tweaks => tweaks_view::render(self, ui, ctx),
+                Tab::Tools => tools_view::render(self, ui, ctx),
+                Tab::Apps => apps_view::render(self, ui, ctx),
+                Tab::Backups => backups_view::render(self, ui, ctx),
+                Tab::IsoBuild => iso_view::render(self, ui, ctx),
+            });
 
         if self.show_donate_modal {
             let mut open = true;
@@ -1020,26 +1374,31 @@ impl eframe::App for LowOsApp {
                     ui.set_max_width(420.0);
                     ui.label("O 01LowOS é 100% gratuito e de código aberto (licença GPL-3.0).");
                     ui.label(
-                        RichText::new("Se o software melhorou seus FPS/latência, você pode apoiar o desenvolvimento:")
-                            .small()
-                            .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(
+                            "Se o software melhorou seus FPS/latência, você pode apoiar o desenvolvimento:",
+                        )
+                        .small()
+                        .color(theme::TEXT_SECONDARY),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                egui::Button::new("Apoiar no GitHub Sponsors")
-                                    .fill(Color32::from_rgb(17, 66, 50)),
+                                egui::Button::new(
+                                    RichText::new("Apoiar no GitHub Sponsors").color(Color32::WHITE),
+                                )
+                                .fill(theme::SUCCESS_BTN),
                             )
                             .clicked()
                         {
-                            if let Err(e) = crate::links::open_url(crate::links::GITHUB_SPONSORS_URL) {
-                                self.banner = Some((false, e));
+                            if let Err(error) = crate::links::open_url(crate::links::GITHUB_SPONSORS_URL)
+                            {
+                                self.banner = Some((false, error));
                             }
                         }
                         if ui.button("Abrir no GitHub (Dar Estrela)").clicked() {
-                            if let Err(e) = crate::links::open_url(crate::links::GITHUB_REPO_URL) {
-                                self.banner = Some((false, e));
+                            if let Err(error) = crate::links::open_url(crate::links::GITHUB_REPO_URL) {
+                                self.banner = Some((false, error));
                             }
                         }
                     });
@@ -1047,10 +1406,16 @@ impl eframe::App for LowOsApp {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("PIX: {}", crate::links::DONATE_PIX_KEY)).monospace());
+                            ui.label(
+                                RichText::new(format!("PIX: {}", crate::links::DONATE_PIX_KEY))
+                                    .monospace(),
+                            );
                             if ui.button("Copiar chave PIX").clicked() {
                                 ctx.copy_text(crate::links::DONATE_PIX_KEY.to_string());
-                                self.banner = Some((true, "Chave PIX copiada para a área de transferência.".into()));
+                                self.banner = Some((
+                                    true,
+                                    "Chave PIX copiada para a área de transferência.".into(),
+                                ));
                             }
                         });
                     }
@@ -1066,25 +1431,75 @@ impl eframe::App for LowOsApp {
     }
 }
 
-pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.linear_multiply(0.5)))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).small().strong());
-        });
-}
+fn render_sidebar_nav_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    counter: Option<&str>,
+    selected: bool,
+    warning_badge: bool,
+) -> egui::Response {
+    let fill = if selected {
+        theme::ACCENT_CYAN_SOFT_BG
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, theme::ACCENT_CYAN.linear_multiply(0.65))
+    } else {
+        Stroke::NONE
+    };
 
-fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(15, 20, 28);
-    visuals.panel_fill = Color32::from_rgb(15, 20, 28);
-    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 20);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(23, 30, 41);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-    visuals.selection.bg_fill = Color32::from_rgb(14, 116, 144);
-    ctx.set_visuals(visuals);
+    let frame_out = egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(label)
+                        .size(13.5)
+                        .strong()
+                        .color(if selected {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::TEXT_PRIMARY
+                        }),
+                );
+                if let Some(count_text) = counter {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (fg, bg) = if warning_badge {
+                            (theme::WARNING_FG, theme::WARNING_BG)
+                        } else if selected {
+                            (theme::ACCENT_CYAN, theme::BG_SURFACE_DEEP)
+                        } else {
+                            (theme::TEXT_MUTED, theme::BG_SURFACE_DEEP)
+                        };
+                        theme::pill_badge(ui, count_text, fg, bg);
+                    });
+                }
+            });
+        });
+
+    if selected {
+        theme::paint_left_accent_stripe(ui, frame_out.response.rect, theme::ACCENT_CYAN);
+    }
+
+    let interact = ui.interact(
+        frame_out.response.rect,
+        ui.id().with(("sidebar_nav", label)),
+        egui::Sense::click(),
+    );
+    if interact.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if !selected {
+            ui.painter().rect_filled(
+                frame_out.response.rect,
+                egui::CornerRadius::same(8),
+                Color32::from_white_alpha(8),
+            );
+        }
+    }
+    interact
 }
