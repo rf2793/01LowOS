@@ -135,6 +135,7 @@ pub struct LowOsApp {
     pub tools_cfg_loaded_once: bool,
     pub cached_gaming_health: Vec<crate::tools::HealthItem>,
     pub cached_runtime_alerts: Vec<crate::tools::RuntimePerformanceAlert>,
+    pub cached_runasadmin_entries: Vec<crate::tools::GameRunAsAdminEntry>,
     pub cached_ram_info: Option<crate::sys::memory::RamSnapshot>,
     pub last_tools_diagnostics_refresh: Option<Instant>,
 
@@ -222,6 +223,7 @@ impl LowOsApp {
             tools_cfg_loaded_once: false,
             cached_gaming_health: Vec::new(),
             cached_runtime_alerts: Vec::new(),
+            cached_runasadmin_entries: Vec::new(),
             cached_ram_info: None,
             last_tools_diagnostics_refresh: None,
             restore_point_gate: Arc::new(Mutex::new(false)),
@@ -251,6 +253,7 @@ impl LowOsApp {
         if should_refresh {
             self.cached_gaming_health = crate::tools::read_gaming_health();
             self.cached_runtime_alerts = crate::tools::detect_runtime_performance_alerts();
+            self.cached_runasadmin_entries = crate::tools::list_game_runasadmin_entries();
             self.cached_ram_info = crate::sys::memory::query_ram();
             self.last_tools_diagnostics_refresh = Some(Instant::now());
         }

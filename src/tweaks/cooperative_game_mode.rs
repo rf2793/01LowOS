@@ -103,6 +103,8 @@ const PROTECTED_NEVER_TOUCH_PROCESSES: &[&str] = &[
     "lsass.exe",
     "svchost.exe",
     "steam.exe",
+    "gameoverlayui.exe",
+    "gameoverlayui64.exe",
     "vgc.exe",
     "vgtray.exe",
 ];

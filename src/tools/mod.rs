@@ -640,6 +640,42 @@ pub fn detect_runtime_performance_alerts() -> Vec<RuntimePerformanceAlert> {
         }
     }
 
+    let alerts_entries = list_game_runasadmin_entries();
+    if !alerts_entries.is_empty() {
+        let preview: Vec<String> = alerts_entries
+            .iter()
+            .take(3)
+            .map(|entry| {
+                let file_name = Path::new(&entry.executable_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&entry.executable_path);
+                format!("{file_name} [{}]", entry.location_label)
+            })
+            .collect();
+        let extra = if alerts_entries.len() > 3 {
+            format!(" (+{})", alerts_entries.len() - 3)
+        } else {
+            String::new()
+        };
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: true,
+            title: "Conflito UIPI / Overlay Steam (RUNASADMIN)",
+            message: format!(
+                "Detectado RUNASADMIN em {}{extra}. Jogos/launchers elevados impedem a Steam (sem Admin) de injetar GameOverlayRenderer64.dll via UIPI — mesmo ocultos em HKLM\\WOW6432Node. Remova em Ferramentas #5 ou aplique 'gpu.steam_overlay_uipi_clean'.",
+                preview.join(", ")
+            ),
+        });
+    }
+
+    if is_steam_running_elevated() {
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: true,
+            title: "Steam rodando como Administrador",
+            message: "steam.exe esta elevado (Admin) com UAC ativo, o que quebra overlay/drag-and-drop e pode falhar launchers como EA App. Feche a Steam e abra novamente sem privilegios de Administrador.".into(),
+        });
+    }
+
     alerts
 }
 
@@ -770,6 +806,17 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
         "Hipervisor/VBS ATIVO (CPUID)".into()
     };
 
+    let runasadmin_entries = list_game_runasadmin_entries();
+    let steam_elevated = is_steam_running_elevated();
+    let overlay_uipi_ok = runasadmin_entries.is_empty() && !steam_elevated;
+    let overlay_uipi_detail = if steam_elevated {
+        "steam.exe elevado (Admin)".into()
+    } else if !runasadmin_entries.is_empty() {
+        format!("{} jogo(s) com RUNASADMIN", runasadmin_entries.len())
+    } else {
+        "Sem conflito UIPI".into()
+    };
+
     vec![
         HealthItem {
             label: "HAGS",
@@ -781,6 +828,11 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
             label: "VBS / Hipervisor",
             ok: vbs_real_off,
             detail: vbs_detail,
+        },
+        HealthItem {
+            label: "Overlay Steam (UIPI)",
+            ok: overlay_uipi_ok,
+            detail: overlay_uipi_detail,
         },
         timer_item,
         HealthItem {
@@ -827,7 +879,252 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
 
 const APPCOMPAT_LAYERS_KEY: &str =
     r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+const APPCOMPAT_LAYERS_HKLM_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+const APPCOMPAT_LAYERS_WOW64_KEY: &str =
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 const FSO_DISABLE_FLAG: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
+const RUNASADMIN_FLAG: &str = "RUNASADMIN";
+
+pub const APPCOMPAT_LAYERS_LOCATIONS: &[(crate::sys::registry::RegHive, &str, &str)] = &[
+    (
+        crate::sys::registry::RegHive::Hkcu,
+        APPCOMPAT_LAYERS_KEY,
+        "HKCU",
+    ),
+    (
+        crate::sys::registry::RegHive::Hklm,
+        APPCOMPAT_LAYERS_HKLM_KEY,
+        "HKLM",
+    ),
+    (
+        crate::sys::registry::RegHive::Hklm,
+        APPCOMPAT_LAYERS_WOW64_KEY,
+        "HKLM\\WOW6432Node",
+    ),
+];
+
+const GAME_RUNASADMIN_DIR_MARKERS: &[&str] = &[
+    r"\games\",
+    r"\jogos\",
+    r"\steamapps\",
+    r"\steamlibrary\",
+    r"\epic games\",
+    r"\riot games\",
+    r"\ea games\",
+    r"\origin games\",
+    r"\ubisoft game launcher\",
+    r"\battle.net\",
+    r"\xboxgames\",
+    r"\gog galaxy\",
+    r"\rockstar games\",
+    r"\amazon games\",
+    r"\playnite\",
+];
+
+const GAME_LAUNCHER_EXES: &[&str] = &[
+    "steam.exe",
+    "epicgameslauncher.exe",
+    "eadesktop.exe",
+    "ubisoftconnect.exe",
+    "upc.exe",
+    "battle.net.exe",
+    "galaxyclient.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "playnite.desktopapp.exe",
+    "playnite.fullscreenapp.exe",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRunAsAdminEntry {
+    pub hive: crate::sys::registry::RegHive,
+    pub subkey: &'static str,
+    pub location_label: &'static str,
+    pub executable_path: String,
+    pub raw_flags: String,
+}
+
+pub fn has_runasadmin_flag(raw_flags: &str) -> bool {
+    raw_flags
+        .split_whitespace()
+        .any(|token| token.eq_ignore_ascii_case(RUNASADMIN_FLAG))
+}
+
+pub fn remove_runasadmin_flag(raw_flags: &str) -> Option<String> {
+    let remaining: Vec<&str> = raw_flags
+        .split_whitespace()
+        .filter(|token| *token != "~" && !token.eq_ignore_ascii_case(RUNASADMIN_FLAG))
+        .collect();
+    if remaining.is_empty() {
+        None
+    } else {
+        Some(format!("~ {}", remaining.join(" ")))
+    }
+}
+
+pub fn is_game_or_launcher_executable_path(executable_path: &str) -> bool {
+    let normalized = executable_path
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if !normalized.ends_with(".exe") {
+        return false;
+    }
+    if GAME_RUNASADMIN_DIR_MARKERS
+        .iter()
+        .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    let file_name = normalized.rsplit('\\').next().unwrap_or(&normalized);
+    GAME_LAUNCHER_EXES.contains(&file_name)
+}
+
+/// Escaneia HKCU, HKLM e HKLM\WOW6432Node (AppCompatFlags\Layers) em busca de executaveis
+/// de jogos ou launchers marcados com RUNASADMIN (causa direta de bloqueio UIPI no Overlay Steam).
+pub fn list_game_runasadmin_entries() -> Vec<GameRunAsAdminEntry> {
+    use crate::sys::registry::{list_value_names, read_value, RegValue};
+
+    let mut entries = Vec::new();
+    for &(hive, subkey, location_label) in APPCOMPAT_LAYERS_LOCATIONS {
+        for value_name in list_value_names(hive, subkey) {
+            if !is_game_or_launcher_executable_path(&value_name) {
+                continue;
+            }
+            if let Ok(Some(RegValue::String(raw_flags))) = read_value(hive, subkey, &value_name) {
+                if has_runasadmin_flag(&raw_flags) {
+                    entries.push(GameRunAsAdminEntry {
+                        hive,
+                        subkey,
+                        location_label,
+                        executable_path: value_name,
+                        raw_flags,
+                    });
+                }
+            }
+        }
+    }
+    entries.sort_by(|left, right| {
+        left.executable_path
+            .to_ascii_lowercase()
+            .cmp(&right.executable_path.to_ascii_lowercase())
+            .then_with(|| left.location_label.cmp(right.location_label))
+    });
+    entries
+}
+
+pub fn remove_runasadmin_for_entry(entry: &GameRunAsAdminEntry) -> Result<String, String> {
+    use crate::sys::registry::{delete_value, read_value, write_value, RegValue};
+
+    let current = match read_value(entry.hive, entry.subkey, &entry.executable_path)? {
+        Some(RegValue::String(value)) => value,
+        _ => {
+            return Ok(format!(
+                "RUNASADMIN ja estava ausente para '{}' ({}).",
+                entry.executable_path, entry.location_label
+            ));
+        }
+    };
+
+    if let Some(updated_flags) = remove_runasadmin_flag(&current) {
+        write_value(
+            entry.hive,
+            entry.subkey,
+            &entry.executable_path,
+            &RegValue::String(updated_flags),
+        )?;
+    } else {
+        delete_value(entry.hive, entry.subkey, &entry.executable_path)?;
+    }
+
+    Ok(format!(
+        "RUNASADMIN removido de '{}' ({}).",
+        entry.executable_path, entry.location_label
+    ))
+}
+
+pub fn is_steam_running_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // Com EnableLUA=0 (UAC completamente desligado), todos os processos rodam elevados sem split-token.
+    if matches!(
+        crate::sys::registry::read_value(
+            crate::sys::registry::RegHive::Hklm,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "EnableLUA",
+        ),
+        Ok(Some(crate::sys::registry::RegValue::DWord(0)))
+    ) {
+        return false;
+    }
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found_elevated = false;
+
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&code_unit| code_unit == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if exe_name.eq_ignore_ascii_case("steam.exe") {
+                    let process_handle =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                    if !process_handle.is_null() {
+                        let mut token_handle = std::ptr::null_mut();
+                        if OpenProcessToken(process_handle, TOKEN_QUERY, &mut token_handle) != 0
+                            && !token_handle.is_null()
+                        {
+                            let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+                            let mut returned_bytes: u32 = 0;
+                            if GetTokenInformation(
+                                token_handle,
+                                TokenElevation,
+                                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                                &mut returned_bytes,
+                            ) != 0
+                                && elevation.TokenIsElevated != 0
+                            {
+                                found_elevated = true;
+                            }
+                            CloseHandle(token_handle);
+                        }
+                        CloseHandle(process_handle);
+                    }
+                    if found_elevated {
+                        break;
+                    }
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        found_elevated
+    }
+}
 
 pub fn validate_full_exe_path(input: &str) -> Result<String, String> {
     let clean = input.trim().trim_matches('"').trim().to_string();
@@ -903,9 +1200,21 @@ pub fn disable_fso_for_exe(input: &str) -> Result<String, String> {
         &exe_path,
         &RegValue::String(new_val),
     )?;
-    Ok(format!(
-        "Fullscreen Optimizations desativado para '{exe_path}'."
-    ))
+    let has_runasadmin_anywhere = APPCOMPAT_LAYERS_LOCATIONS.iter().any(|&(hive, subkey, _)| {
+        matches!(
+            read_value(hive, subkey, &exe_path),
+            Ok(Some(RegValue::String(flags))) if has_runasadmin_flag(&flags)
+        )
+    });
+    if has_runasadmin_anywhere {
+        Ok(format!(
+            "Fullscreen Optimizations desativado para '{exe_path}'. Aviso: RUNASADMIN detectado neste executavel (pode bloquear o Overlay da Steam via UIPI — remova logo abaixo)."
+        ))
+    } else {
+        Ok(format!(
+            "Fullscreen Optimizations desativado para '{exe_path}'."
+        ))
+    }
 }
 
 pub fn restore_fso_for_exe(exe_path: &str) -> Result<String, String> {
@@ -999,6 +1308,46 @@ mod tests {
             remove_fso_flag("~ HIGHDPIAWARE DISABLEDXMAXIMIZEDWINDOWEDMODE").as_deref(),
             Some("~ HIGHDPIAWARE")
         );
+    }
+
+    #[test]
+    fn runasadmin_flag_helpers_preserve_other_compat_flags() {
+        assert!(has_runasadmin_flag("RUNASADMIN"));
+        assert!(has_runasadmin_flag("~ HIGHDPIAWARE runasadmin"));
+        assert!(!has_runasadmin_flag("~ HIGHDPIAWARE DISABLEDXMAXIMIZEDWINDOWEDMODE"));
+
+        assert_eq!(remove_runasadmin_flag("RUNASADMIN"), None);
+        assert_eq!(remove_runasadmin_flag("~ RUNASADMIN"), None);
+        assert_eq!(
+            remove_runasadmin_flag("~ RUNASADMIN HIGHDPIAWARE").as_deref(),
+            Some("~ HIGHDPIAWARE")
+        );
+        assert_eq!(
+            remove_runasadmin_flag("~ DISABLEDXMAXIMIZEDWINDOWEDMODE runasadmin").as_deref(),
+            Some("~ DISABLEDXMAXIMIZEDWINDOWEDMODE")
+        );
+    }
+
+    #[test]
+    fn game_or_launcher_path_classifier_targets_games_and_ignores_system_or_dev_apps() {
+        assert!(is_game_or_launcher_executable_path(
+            r"D:\Games\Grand Theft Auto VI\AmericasLauncher.exe"
+        ));
+        assert!(is_game_or_launcher_executable_path(
+            r"D:\SteamLibrary\steamapps\common\CS2\game\bin\win64\cs2.exe"
+        ));
+        assert!(is_game_or_launcher_executable_path(
+            r"C:\Program Files (x86)\Steam\steam.exe"
+        ));
+        assert!(is_game_or_launcher_executable_path(
+            r"C:\Riot Games\League of Legends\Game\League of Legends.exe"
+        ));
+        assert!(!is_game_or_launcher_executable_path(
+            r"C:\Users\rf279\AppData\Local\Programs\antigravity\Antigravity.exe"
+        ));
+        assert!(!is_game_or_launcher_executable_path(
+            r"C:\Program Files (x86)\AMD\Chipset_Software\QT_Dependencies\Setup.exe"
+        ));
     }
 
     #[test]

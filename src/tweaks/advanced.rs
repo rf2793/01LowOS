@@ -6119,6 +6119,92 @@ impl Tweak for SteamCefHwAccelOffTweak {
     }
 }
 
+pub struct SteamOverlayUipiCleanTweak {
+    meta: TweakMeta,
+}
+
+impl SteamOverlayUipiCleanTweak {
+    pub fn new() -> Self {
+        Self {
+            meta: TweakMeta {
+                id: "gpu.steam_overlay_uipi_clean",
+                name: "Overlay Steam / Jogos: Remover RUNASADMIN indevido de jogos e launchers (UIPI)",
+                category: Category::GpuLatency,
+                risk: RiskLevel::Low,
+                requires_reboot: false,
+                requires_admin: true,
+                description: "Varre HKCU, HKLM e HKLM\\WOW6432Node (AppCompatFlags\\Layers) e remove a flag RUNASADMIN de executaveis de jogos e launchers (preservando HIGHDPIAWARE e DISABLEDXMAXIMIZEDWINDOWEDMODE). Sem isso, o isolamento UIPI do Windows impede a Steam sem Admin de injetar GameOverlayRenderer64.dll no jogo — especialmente quando UAC esta em 'Nunca notificar'. Nunca altera apps fora de pastas de jogos.",
+                details: vec![
+                    r"Escaneia HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers".into(),
+                    r"Escaneia HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers".into(),
+                    r"Escaneia HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers".into(),
+                    "Remove apenas RUNASADMIN de jogos/launchers e salva snapshot completo para reversao".into(),
+                ],
+            },
+        }
+    }
+}
+
+impl Tweak for SteamOverlayUipiCleanTweak {
+    fn meta(&self) -> &TweakMeta {
+        &self.meta
+    }
+
+    fn check(&self) -> TweakStatus {
+        let entries = crate::tools::list_game_runasadmin_entries();
+        if entries.is_empty() {
+            TweakStatus::Applied
+        } else {
+            TweakStatus::NotApplied
+        }
+    }
+
+    fn apply(&self, backups: &BackupStore) -> Result<String, String> {
+        let entries = crate::tools::list_game_runasadmin_entries();
+        if entries.is_empty() {
+            return Ok(
+                "Nenhum jogo ou launcher com RUNASADMIN encontrado em HKCU, HKLM ou HKLM\\WOW6432Node."
+                    .into(),
+            );
+        }
+
+        let snapshot: Vec<RegSnapshotEntry> = entries
+            .iter()
+            .map(|entry| RegSnapshotEntry {
+                hive: entry.hive,
+                subkey: entry.subkey.to_string(),
+                name: entry.executable_path.clone(),
+                existed: true,
+                value: Some(RegValue::String(entry.raw_flags.clone())),
+                use_backup_restore: false,
+            })
+            .collect();
+        let (created_backup, rollback_snapshot) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snapshot, backups)?;
+
+        for entry in &entries {
+            if let Err(remove_error) = crate::tools::remove_runasadmin_for_entry(entry) {
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created_backup,
+                    &rollback_snapshot,
+                    backups,
+                    remove_error,
+                ));
+            }
+        }
+
+        Ok(format!(
+            "RUNASADMIN removido de {} executavel(is) de jogo/launcher (HKCU/HKLM/WOW6432Node).",
+            entries.len()
+        ))
+    }
+
+    fn revert(&self, backups: &BackupStore) -> Result<String, String> {
+        RegistryTweak::revert_backup_id(self.meta.id, backups)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

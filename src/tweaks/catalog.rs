@@ -10,7 +10,7 @@ use crate::tweaks::advanced::{
     MemoryCompressionTweak, MmAgentPrelaunchTweak, NicPowerMgmtTweak, NvidiaDynamicPstateTweak,
     NvidiaTelemetryTweak, NvmeStorageMsiTweak, OptionalFeaturesTweak,
     PnpUnusedDevicesTweak, PowerOverlayBestPerfTweak, PresentMonFpsTweak, ReservedStorageOffTweak,
-    SmartScreenAclTweak, SteamCefHwAccelOffTweak,
+    SmartScreenAclTweak, SteamCefHwAccelOffTweak, SteamOverlayUipiCleanTweak,
     SystemAppxTweak, TcpNagleTweak, ThirdPartyBloatTweak, UsbAudioMsiModeTweak,
     UsbD3SuspendTweak, UsbDevicePowerMgmtTweak, UsbHubPowerMgmtTweak,
 };
@@ -183,6 +183,7 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(NvidiaDrsProfileTweak::new()));
     list.push(Box::new(NvidiaDrsProfileTweak::texture_quality()));
     list.push(Box::new(AudioEnhancementsTweak::new()));
+    list.push(Box::new(SteamOverlayUipiCleanTweak::new()));
 
     // 2. SISTEMA & KERNEL
     let mut legacy_ops = Vec::new();
@@ -1978,6 +1979,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "gpu.msi_mode",
     "gpu.nvidia_telemetry_off",
     "gpu.nvidia_power_shader_cache",
+    "gpu.steam_overlay_uipi_clean",
     "sys.audio_enhancements_off",
     "sys.legacy_cleanup_reg",
     "sys.legacy_cleanup_irq",

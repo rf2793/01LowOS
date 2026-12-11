@@ -426,12 +426,89 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .corner_radius(8.0)
                 .inner_margin(12.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("5. Fullscreen Optimizations (FSO) por Jogo — Exclusive Fullscreen").strong());
+                    ui.label(RichText::new("5. Compatibilidade por Jogo — FSO & Overlay Steam (UIPI / RUNASADMIN)").strong());
                     ui.label(
-                        RichText::new("Aplica DISABLEDXMAXIMIZEDWINDOWEDMODE via HKCU\\AppCompatFlags\\Layers sem alterar arquivos do jogo (100% seguro com anti-cheats, não requer Admin).")
+                        RichText::new("Gerencia DISABLEDXMAXIMIZEDWINDOWEDMODE (FSO) e detecta/remove RUNASADMIN em jogos/launchers nos 3 hives (HKCU, HKLM e HKLM\\WOW6432Node) para impedir bloqueio UIPI do Overlay da Steam.")
                             .small()
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
+                    ui.add_space(6.0);
+                    let runasadmin_list = app.cached_runasadmin_entries.clone();
+                    if runasadmin_list.is_empty() {
+                        ui.label(
+                            RichText::new("Overlay Steam / UIPI: nenhum jogo ou launcher com RUNASADMIN em HKCU, HKLM ou HKLM\\WOW6432Node.")
+                                .small()
+                                .color(Color32::from_rgb(52, 211, 153)),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Conflito UIPI detectado: {} jogo(s)/launcher(s) com RUNASADMIN (bloqueia GameOverlayRenderer64.dll):",
+                                    runasadmin_list.len()
+                                ))
+                                .strong()
+                                .small()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                            if ui.small_button("Remover RUNASADMIN de todos").clicked() {
+                                let mut removed_count = 0usize;
+                                let mut first_error: Option<String> = None;
+                                for entry in &runasadmin_list {
+                                    match crate::tools::remove_runasadmin_for_entry(entry) {
+                                        Ok(msg) => {
+                                            removed_count += 1;
+                                            app.push_session_log(msg);
+                                        }
+                                        Err(err) => {
+                                            if first_error.is_none() {
+                                                first_error = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                                app.refresh_tools_diagnostics_if_stale(true);
+                                if let Some(err) = first_error {
+                                    app.banner = Some((
+                                        false,
+                                        format!("Removido de {removed_count} item(ns), com erro: {err}"),
+                                    ));
+                                } else {
+                                    app.banner = Some((
+                                        true,
+                                        format!("RUNASADMIN removido de {removed_count} jogo(s)/launcher(s)."),
+                                    ));
+                                }
+                            }
+                        });
+                        for entry in &runasadmin_list {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}] {}",
+                                        entry.location_label, entry.executable_path
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(Color32::from_rgb(254, 243, 199)),
+                                );
+                                if ui.small_button("Remover RUNASADMIN").clicked() {
+                                    match crate::tools::remove_runasadmin_for_entry(entry) {
+                                        Ok(msg) => {
+                                            app.refresh_tools_diagnostics_if_stale(true);
+                                            app.banner = Some((true, msg.clone()));
+                                            app.push_session_log(msg);
+                                        }
+                                        Err(err) => {
+                                            app.banner = Some((false, err));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add(
