@@ -10,17 +10,18 @@ use crate::tweaks::advanced::{
     MemoryCompressionTweak, MmAgentPrelaunchTweak, NicPowerMgmtTweak, NvidiaDynamicPstateTweak,
     NvidiaTelemetryTweak, NvmeStorageMsiTweak, OptionalFeaturesTweak,
     PnpUnusedDevicesTweak, PowerOverlayBestPerfTweak, PresentMonFpsTweak, ReservedStorageOffTweak,
-    SmartScreenAclTweak,
+    SmartScreenAclTweak, SteamCefHwAccelOffTweak,
     SystemAppxTweak, TcpNagleTweak, ThirdPartyBloatTweak, UsbAudioMsiModeTweak,
     UsbD3SuspendTweak, UsbDevicePowerMgmtTweak, UsbHubPowerMgmtTweak,
 };
+use crate::tweaks::cooperative_game_mode::CooperativeGameModeTweak;
 use crate::tweaks::network::{
     NetBiosOffTweak, NetQosNicFlowTweak, NetRscUdpLatencyTweak, NetTcpBbr2Tweak, NicBindingsTweak,
     NicInterruptModerationOffTweak, NicLsoUsoOffTweak, NicRssTweak, NicWolEeeTweak,
     WinInetWpadTweak,
 };
 use crate::tweaks::power::{
-    DeviceWakeTweak, HiberfilOffTweak, HybridCpuPcoreTweak, PowerPlanTweak,
+    BalancedIoPowerTweak, DeviceWakeTweak, HiberfilOffTweak, HybridCpuPcoreTweak, PowerPlanTweak,
 };
 use crate::tweaks::nvidia_drs::NvidiaDrsProfileTweak;
 use crate::tweaks::registry_tweak::{RegOp, RegistryTweak};
@@ -97,6 +98,8 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             RegOp::set(RegHive::Hklm, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", dw(0)),
         ],
         vec![
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\GameBar", "AutoGameModeEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\GameBar", "AllowAutoGameMode", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\GameBar", "ShowStartupPanel", dw(1)),
             RegOp::set(RegHive::Hkcu, r"System\GameConfigStore", "GameDVR_Enabled", dw(1)),
@@ -114,19 +117,31 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(RegistryTweak::with_defaults(
         TweakMeta {
             id: "gpu.gamebar_presence_off",
-            name: "Bloquear GameBarPresenceWriter e GameBar em 2º plano (IFEO)",
+            name: "Bloquear GameBarPresenceWriter (WinRT ActivationType=0) e GameBar em 2o plano",
             category: Category::GpuLatency,
             risk: RiskLevel::Low,
             requires_reboot: false,
             requires_admin: true,
-            description: "Redireciona GameBarPresenceWriter.exe e GameBar.exe para systray.exe, evitando o processo residual da Game Bar (~145 MB RAM) sem afetar Xbox App, Game Pass ou Modo de Jogo. Atenção: o atalho Win+G não abrirá a Game Bar até reverter.",
+            description: "Desativa na raiz a ativacao WinRT do GameBarPresenceWriter (ActivationType=0, sem sequer criar processo systray.exe ao abrir jogos, conforme PC-Tuning registry-opts.md) e redireciona GameBar.exe via IFEO, mantendo Xbox App, Game Pass e Modo de Jogo intactos. Atencao: o atalho Win+G nao abrira a Game Bar ate reverter.",
             details: vec![],
         },
         vec![
+            RegOp::set_br(
+                RegHive::Hklm,
+                r"SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Gaming.GameBar.PresenceServer.Internal.PresenceWriter",
+                "ActivationType",
+                dw(0),
+            ),
             RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\GameBarPresenceWriter.exe", "Debugger", sz(r"C:\Windows\System32\systray.exe")),
             RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\GameBar.exe", "Debugger", sz(r"C:\Windows\System32\systray.exe")),
         ],
         vec![
+            RegOp::set_br(
+                RegHive::Hklm,
+                r"SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Gaming.GameBar.PresenceServer.Internal.PresenceWriter",
+                "ActivationType",
+                dw(1),
+            ),
             RegOp::delete(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\GameBarPresenceWriter.exe", "Debugger"),
             RegOp::delete(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\GameBar.exe", "Debugger"),
         ],
@@ -135,19 +150,19 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(RegistryTweak::with_defaults(
         TweakMeta {
             id: "gpu.mmcss_games",
-            name: "Perfil MMCSS padrão validado para jogos",
+            name: "Perfil MMCSS otimizado para jogos e audio (Microsoft Learn)",
             category: Category::GpuLatency,
             risk: RiskLevel::Low,
             requires_reboot: true,
             requires_admin: true,
-            description: "Define SystemResponsiveness=20, NetworkThrottlingIndex=10, Scheduling Category=Medium e Priority=2 (evita sufocar threads de rede/sistema).",
+            description: "Ajusta o Multimedia Class Scheduler Service com valores validos documentados no Microsoft Learn: SystemResponsiveness=10 (minimo real valido; <10 e revertido para 20 pelo Windows), Tasks\\Games Scheduling Category=High e Priority=6, e NetworkThrottlingIndex=0xFFFFFFFF (desativa o limite de 10 pacotes/ms durante VoIP/audio MMCSS). Nao grava GPU Priority/SFIO Priority pois a Microsoft documenta que ambos nao sao usados.",
             details: vec![],
         },
         vec![
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", dw(20)),
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", dw(10)),
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Scheduling Category", sz("Medium")),
-            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Priority", dw(2)),
+            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", dw(10)),
+            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "NetworkThrottlingIndex", dw(0xFFFF_FFFF)),
+            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Scheduling Category", sz("High")),
+            RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games", "Priority", dw(6)),
         ],
         vec![
             RegOp::set(RegHive::Hklm, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", dw(20)),
@@ -164,6 +179,7 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(GpuNicMsiModeTweak::new()));
     list.push(Box::new(NvidiaTelemetryTweak::new()));
     list.push(Box::new(NvidiaDynamicPstateTweak::new()));
+    list.push(Box::new(NvidiaDrsProfileTweak::power_and_shader_cache()));
     list.push(Box::new(NvidiaDrsProfileTweak::new()));
     list.push(Box::new(NvidiaDrsProfileTweak::texture_quality()));
     list.push(Box::new(AudioEnhancementsTweak::new()));
@@ -242,22 +258,26 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(RegistryTweak::with_defaults(
         TweakMeta {
             id: "sys.vbs_hvci_off",
-            name: "Desativar VBS / HVCI / Credential Guard",
+            name: "Desativar VBS / HVCI / Credential Guard / Windows Hello VBS (24H2+)",
             category: Category::SystemKernel,
             risk: RiskLevel::Medium,
             requires_reboot: true,
             requires_admin: true,
-            description: "Desliga Virtualization-Based Security (EnableVirtualizationBasedSecurity=0), Memory Integrity (HVCI Enabled=0) e LsaCfgFlags=0 para eliminar overhead de hipervisor nos jogos.",
+            description: "Desliga Virtualization-Based Security (EnableVirtualizationBasedSecurity=0, RequirePlatformSecurityFeatures=0), Memory Integrity (HVCI=0), LsaCfgFlags=0 e o cenario DeviceGuard\\Scenarios\\WindowsHello (Enabled=0, que no Win11 24H2+ mantem o VBS/VSM ligado mesmo com HVCI desligado). Preserva servicos NgcSvc/WbioSrvc/TokenBroker. Atencao: jogos com Vanguard/FACEIT podem exigir HVCI ativo, e se houver UEFI Lock gravado na placa-mae pode exigir SecConfig.efi ou SVM off na BIOS.",
             details: vec![],
         },
         vec![
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", dw(0)),
+            RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "RequirePlatformSecurityFeatures", dw(0)),
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", dw(0)),
+            RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\WindowsHello", "Enabled", dw(0)),
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\Lsa", "LsaCfgFlags", dw(0)),
         ],
         vec![
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", dw(1)),
+            RegOp::delete(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard", "RequirePlatformSecurityFeatures"),
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", dw(1)),
+            RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\WindowsHello", "Enabled", dw(1)),
             RegOp::delete(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\Lsa", "LsaCfgFlags"),
         ],
     )));
@@ -318,8 +338,10 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "ClearPageFileAtShutdown", dw(0)),
         ],
         vec![
+            RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled", dw(7)),
             RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\CrashControl", "AutoReboot", dw(1)),
             RegOp::delete(RegHive::Hklm, r"SOFTWARE\Policies\Microsoft\Windows\System", "RSoPLogging"),
+            RegOp::set(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "ClearPageFileAtShutdown", dw(0)),
         ],
     )));
 
@@ -565,9 +587,12 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         vec![ServiceTarget::auto("bthserv")],
     )));
 
+    list.push(Box::new(CooperativeGameModeTweak::new()));
+
     // 3. ENERGIA
-    list.push(Box::new(PowerPlanTweak::new()));
+    list.push(Box::new(BalancedIoPowerTweak::new()));
     list.push(Box::new(PowerOverlayBestPerfTweak::new()));
+    list.push(Box::new(PowerPlanTweak::new()));
     list.push(Box::new(HiberfilOffTweak::new()));
     list.push(Box::new(DeviceWakeTweak::new()));
     list.push(Box::new(UsbDevicePowerMgmtTweak::new()));
@@ -681,6 +706,27 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
 
     list.push(Box::new(RegistryTweak::with_defaults(
         TweakMeta {
+            id: "user.raw_mouse_throttle_bg",
+            name: "Mouse 1000 Hz+: Reduzir taxa de mensagens para janelas em 2o plano (RawMouseThrottleDuration=20)",
+            category: Category::UserHkcu,
+            risk: RiskLevel::Low,
+            requires_reboot: false,
+            requires_admin: false,
+            description: "Ajusta RawMouseThrottleDuration=20 ms (50 Hz, maximo suportado pelo Win11 22H2+/KB5027303; padrao 8 ms / 125 Hz) para reduzir em 2,5x os wakeups de CPU em apps abertos atras do jogo quando voce move mouses de 1000-8000 Hz. O jogo em primeiro plano continua recebendo 100% da taxa bruta do mouse sem qualquer atraso (PC-Tuning secao 11.52).",
+            details: vec![],
+        },
+        vec![
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "RawMouseThrottleDuration", dw(20)),
+        ],
+        vec![
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Mouse", "RawMouseThrottleDuration", dw(8)),
+        ],
+    )));
+
+    list.push(Box::new(SteamCefHwAccelOffTweak::new()));
+
+    list.push(Box::new(RegistryTweak::with_defaults(
+        TweakMeta {
             id: "user.keyboard_accessibility",
             name: "Teclado rápido + Desativar atalhos de acessibilidade (5x Shift/HighContrast/MouseKeys) e Snipping no Print",
             category: Category::UserHkcu,
@@ -738,6 +784,12 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         ],
         vec![
             RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "MenuShowDelay", sz("400")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "WaitToKillAppTimeout", sz("20000")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "HungAppTimeout", sz("5000")),
+            RegOp::delete(RegHive::Hkcu, r"Control Panel\Desktop", "LowLevelHooksTimeout"),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "AutoEndTasks", sz("0")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "FontSmoothing", sz("2")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "UserPreferencesMask", RegValue::Binary(vec![0x9e, 0x1e, 0x07, 0x80, 0x12, 0x00, 0x00, 0x00])),
             RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop\WindowMetrics", "MinAnimate", sz("1")),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "VisualFXSetting", dw(0)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Lighting", "AmbientLightingEnabled", dw(1)),
@@ -783,12 +835,24 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
             RegOp::delete(RegHive::Hkcu, r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32", ""),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Hidden", dw(2)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarMn", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowCopilotButton", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "DisallowShaking", dw(0)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapAssistFlyout", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "EnableSnapBar", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackProgs", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_AccountNotifications", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_IrisRecommendations", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowSyncProviderNotifications", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings", "TaskbarEndTask", dw(0)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode", dw(1)),
+            RegOp::delete(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled"),
+            RegOp::delete(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Search", "BackgroundAppGlobalToggle"),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDynamicSearchBoxEnabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\SearchSettings", "IsDeviceSearchHistoryEnabled", dw(1)),
-            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "ShowTaskViewButton", dw(1)),
-            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings", "TaskbarEndTask", dw(0)),
+            RegOp::delete(RegHive::Hkcu, r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell", "FolderType"),
         ],
     )));
 
@@ -903,12 +967,28 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         vec![
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Clipboard", "EnableClipboardHistory", dw(1)),
             RegOp::set(RegHive::Hkcu, r"SOFTWARE\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", dw(0)),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "ScreenSaveActive", sz("1")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "ScreenSaverIsSecure", sz("0")),
+            RegOp::set(RegHive::Hkcu, r"Control Panel\Desktop", "ScreenSaveTimeOut", sz("900")),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "ContentDeliveryAllowed", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "FeatureManagementEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "OemPreInstalledAppsEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "PreInstalledAppsEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SilentInstalledAppsEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SoftLandingEnabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "RotatingLockScreenEnabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "RotatingLockScreenOverlayEnabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-310093Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338387Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338393Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled", dw(1)),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Enabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement", "ScoobeSystemSettingEnabled", dw(1)),
+            RegOp::delete(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.Suggested", "Enabled"),
+            RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings", "NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", dw(1)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\InputPersonalization", "RestrictImplicitInkCollection", dw(0)),
             RegOp::set(RegHive::Hkcu, r"Software\Microsoft\InputPersonalization", "RestrictImplicitTextCollection", dw(0)),
@@ -1467,6 +1547,38 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
     list.push(Box::new(PnpUnusedDevicesTweak::new()));
 
     // 7. SERVIÇOS DO WINDOWS (granulares e sem duplicatas)
+    list.push(Box::new(SsdOnlyTweak::new(Box::new(ServiceGroupTweak::new(
+        TweakMeta {
+            id: "svc.sysmain_off",
+            name: "Servico: Desativar SysMain / Superfetch (somente PCs sem HDD)",
+            category: Category::WindowsServices,
+            risk: RiskLevel::Low,
+            requires_reboot: true,
+            requires_admin: true,
+            description: "Desativa o servico SysMain (Superfetch) em sistemas 100% SSD/NVMe, eliminando varreduras e pre-carregamento em segundo plano (recomendacao Microsoft Soft Real-Time e PC-Tuning 11.18). Protegido por trava automatica contra HDD e sem tocar no servico Themes. Nota: aplique depois de sys.memory_compression_off / sys.mmagent_prelaunch_off (que consultam o MMAgent).",
+            details: vec![],
+        },
+        vec![ServiceTarget::disable_default_auto("SysMain")],
+    )))));
+
+    list.push(Box::new(ServiceGroupTweak::new(
+        TweakMeta {
+            id: "svc.ndu_storsvc_dusmsvc_off",
+            name: "Servicos: Desativar Ndu (filtro de rede), DusmSvc e StorSvc (mantem Themes)",
+            category: Category::WindowsServices,
+            risk: RiskLevel::Medium,
+            requires_reboot: true,
+            requires_admin: true,
+            description: "Desativa o driver de filtro de contagem de dados de rede Ndu.sys (Ndu), o servico de estatisticas de uso de dados (DusmSvc) e o servico de armazenamento em 2o plano (StorSvc), preservando 100% do servico Themes (zero quebra em Electron/Chromium). Atencao: o historico de uso de dados nas Configuracoes e o Sensor de Armazenamento ficam desativados ate reverter.",
+            details: vec![],
+        },
+        vec![
+            ServiceTarget::disable_default_auto("Ndu"),
+            ServiceTarget::disable_default_auto("DusmSvc"),
+            ServiceTarget::disable("StorSvc"),
+        ],
+    )));
+
     list.push(Box::new(ServiceGroupTweak::new(
         TweakMeta {
             id: "svc.windows_update_telemetry",
@@ -1865,6 +1977,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "gpu.presentmon_fps",
     "gpu.msi_mode",
     "gpu.nvidia_telemetry_off",
+    "gpu.nvidia_power_shader_cache",
     "sys.audio_enhancements_off",
     "sys.legacy_cleanup_reg",
     "sys.legacy_cleanup_irq",
@@ -1888,7 +2001,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "sys.defender_game_exclusions",
     "sys.defender_scan_throttle",
     "sys.ifeo_touch_voice_off",
-    "power.plan_01lowos",
+    "power.balanced_io_max",
     "power.overlay_best_perf",
     "power.hiberfil_off",
     "power.device_wake_off",
@@ -1896,6 +2009,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "power.usb_hub_pm_off",
     "power.usb_d3_suspend_off",
     "power.hdaudio_idle_off",
+    "net.rss_cpu2",
     "net.wol_eee_off",
     "net.nic_power_mgmt_off",
     "net.llmnr_mdns_wpad_off",
@@ -1904,6 +2018,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "net.qos_nic_flow_off",
     "net.netbios_off",
     "user.mouse_raw",
+    "user.raw_mouse_throttle_bg",
     "user.keyboard_accessibility",
     "user.visual_perf",
     "user.explorer_clean",
@@ -1923,6 +2038,7 @@ pub const SAFE_GAMING_PRESET: &[&str] = &[
     "bloat.lockscreen_logon_clean",
     "bloat.maintenance_background_off",
     "bloat.actioncenter_sso",
+    "svc.sysmain_off",
     "tasks.windows_bloat",
     "tasks.legacy_cleanup",
 ];
@@ -1961,15 +2077,11 @@ pub fn revert_removed_tweaks_if_backed_up(
     (reverted, errors)
 }
 
-/// Melhorias em que aplicar == restaurar padrão DE PROPÓSITO: nos dois casos
-/// o "tweak" é justamente garantir o perfil padrão validado do Windows, e o
-/// reset-default existe para desfazer desvios de outros otimizadores.
-/// - `gpu.mmcss_games`: perfil MMCSS padrão validado (SystemResponsiveness=20,
-///   NetworkThrottlingIndex=10, Scheduling Category=Medium, Priority=2)
+/// Melhorias em que aplicar == restaurar padrao DE PROPOSITO:
 /// - `sys.storage_trim_on`: garantir TRIM ativo (DisableDeleteNotify=0)
-///   Qualquer OUTRO RegistryTweak com apply idêntico ao padrão é erro de
-///   catálogo: o botão "Padrão Win" não restauraria nada.
-pub const APPLY_EQUALS_DEFAULT_ALLOWED: &[&str] = &["gpu.mmcss_games", "sys.storage_trim_on"];
+///
+/// Qualquer outro RegistryTweak com apply identico ao padrao e erro de catalogo.
+pub const APPLY_EQUALS_DEFAULT_ALLOWED: &[&str] = &["sys.storage_trim_on"];
 
 pub fn validate_catalog(catalog: &[Box<dyn Tweak>]) -> Result<(), String> {
     let mut ids = HashSet::new();

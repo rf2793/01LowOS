@@ -21,6 +21,7 @@ const SUB_BUTTON: &str = "4f971e89-eebd-4455-a8de-9e59040e7347";
 const SUB_VIDEO: &str = "7516b95f-f776-4464-8c53-06167f40cc99";
 const SUB_WIRELESS: &str = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1";
 
+#[derive(Clone, Copy)]
 struct PowerSettingDef {
     name: &'static str,
     subgroup: &'static str,
@@ -60,6 +61,29 @@ const EXTRA_POWER_SETTINGS: &[PowerSettingDef] = &[
     PowerSettingDef { name: "PROCTHROTTLEMIN1", subgroup: SUB_CPU, setting: "893dee8e-2bef-41e0-89c6-b55d0929964d", value: 100 },
     PowerSettingDef { name: "PROCTHROTTLEMAX1", subgroup: SUB_CPU, setting: "bc5038f7-23e0-4960-96da-33abaf5935ed", value: 100 },
     PowerSettingDef { name: "PERFINCPOL1", subgroup: SUB_CPU, setting: "465e1f50-b610-473a-ab58-00d1077dc419", value: 2 },
+    PowerSettingDef { name: "NVMEIDLETIMEOUT2", subgroup: SUB_DISK, setting: "d3d55efd-c1ff-424e-9dc3-441be7833010", value: 0 },
+    PowerSettingDef { name: "NVMELATENCYTOLERANCE2", subgroup: SUB_DISK, setting: "dbc9e238-6de9-49e3-92cd-8c2b4946b472", value: 0 },
+    PowerSettingDef { name: "NVMENOPPME", subgroup: SUB_DISK, setting: "fc7372b6-ab2d-43ee-8797-15e9841f2cca", value: 0 },
+    PowerSettingDef { name: "AHCI_HIPM_DIPM", subgroup: SUB_DISK, setting: "0b2d69d7-a2a1-449c-9680-f91c70521c60", value: 0 },
+    PowerSettingDef { name: "AHCI_ADAPTIVE", subgroup: SUB_DISK, setting: "dab60367-53fe-4fbc-825e-521d069d2456", value: 0 },
+    PowerSettingDef { name: "WIRELESS_POWER", subgroup: SUB_WIRELESS, setting: "12bbebe6-58d6-4636-95bb-3217ef867c1a", value: 0 },
+];
+
+const BALANCED_IO_PRIMARY_SETTINGS: &[PowerSettingDef] = &[
+    PowerSettingDef { name: "ASPM", subgroup: SUB_PCIE, setting: "ee12f906-d277-404b-b6da-e5fa1a576df5", value: 0 },
+    PowerSettingDef { name: "USBSELECTIVE", subgroup: SUB_USB, setting: "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", value: 0 },
+    PowerSettingDef { name: "USB3LPM", subgroup: SUB_USB, setting: "d4e98f31-5ffe-4ce1-be31-1b38b384c009", value: 0 },
+    PowerSettingDef { name: "NVMEIDLETIMEOUT", subgroup: SUB_DISK, setting: "d639518a-e56d-4345-8af2-b9f32fb26109", value: 0 },
+    PowerSettingDef { name: "NVMELATENCYTOLERANCE", subgroup: SUB_DISK, setting: "fc95af4d-40e7-4b6d-835a-56d131dbc80e", value: 0 },
+    PowerSettingDef { name: "DISKIDLE", subgroup: SUB_DISK, setting: "6738e2c4-e8a5-4a42-b16a-e040e769756e", value: 0 },
+    PowerSettingDef { name: "STANDBYIDLE", subgroup: SUB_SLEEP, setting: "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", value: 0 },
+    PowerSettingDef { name: "HIBERNATEIDLE", subgroup: SUB_SLEEP, setting: "9d7815a6-7ee4-497e-8888-515a05f02364", value: 0 },
+    PowerSettingDef { name: "HYBRIDSLEEP", subgroup: SUB_SLEEP, setting: "94ac6d29-73ce-41a6-809f-6363ba21b47e", value: 0 },
+    PowerSettingDef { name: "RTCWAKE", subgroup: SUB_SLEEP, setting: "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d", value: 0 },
+    PowerSettingDef { name: "VIDEOIDLE", subgroup: SUB_VIDEO, setting: "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", value: 0 },
+];
+
+const BALANCED_IO_EXTRA_SETTINGS: &[PowerSettingDef] = &[
     PowerSettingDef { name: "NVMEIDLETIMEOUT2", subgroup: SUB_DISK, setting: "d3d55efd-c1ff-424e-9dc3-441be7833010", value: 0 },
     PowerSettingDef { name: "NVMELATENCYTOLERANCE2", subgroup: SUB_DISK, setting: "dbc9e238-6de9-49e3-92cd-8c2b4946b472", value: 0 },
     PowerSettingDef { name: "NVMENOPPME", subgroup: SUB_DISK, setting: "fc7372b6-ab2d-43ee-8797-15e9841f2cca", value: 0 },
@@ -130,15 +154,33 @@ impl PowerPlanTweak {
         Self {
             meta: TweakMeta {
                 id: "power.plan_01lowos",
-                name: "Plano de Energia 01LowOS - perfil corrigido",
+                name: "Plano de Energia Customizado 01LowOS (opcional, desativa Power Mode Overlay)",
                 category: Category::Power,
-                risk: RiskLevel::Low,
+                risk: RiskLevel::Medium,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Clona o plano Alto Desempenho e aplica 20 parâmetros principais + 14 extras validados (CPPC autônomo, Efficiency Class 1 para CPUs híbridas Intel, CPU Rocket, C-states mantidos, ASPM/USB LPM/NVMe Primário+Secundário/NOPPME/AHCI LPM off, Wi-Fi Max Perf e sem suspensão).",
+                description: "Clona o plano Alto Desempenho com parametros fixos de CPU e I/O. Opcional (fora do Preset Seguro): no Windows 11, planos customizados desativam o Power Mode Overlay ('Melhor desempenho') do plano Equilibrado. Em CPUs Ryzen X3D Dual-CCD (7900X3D/7950X3D/9900X3D/9950X3D), preserva automaticamente o core parking (CPMINCORES=0) para nao prejudicar o 3D V-Cache.",
                 details,
             },
         }
+    }
+
+    fn effective_primary_settings() -> Vec<PowerSettingDef> {
+        let dual_ccd_x3d = crate::sys::cpu::is_dual_ccd_amd_x3d();
+        POWER_SETTINGS
+            .iter()
+            .copied()
+            .map(|mut definition| {
+                if dual_ccd_x3d {
+                    if definition.name == "CPMINCORES" {
+                        definition.value = 0;
+                    } else if definition.name == "PROCTHROTTLEMIN" {
+                        definition.value = 5;
+                    }
+                }
+                definition
+            })
+            .collect()
     }
 
     fn find_existing_plan_guid() -> Option<String> {
@@ -154,7 +196,7 @@ impl PowerPlanTweak {
         None
     }
 
-    fn get_active_scheme_line() -> Result<(String, String), String> {
+    pub fn get_active_scheme_line() -> Result<(String, String), String> {
         let out = run_hidden_checked("powercfg.exe", &["/getactivescheme"], &[0])?;
         let text = out.stdout.trim().to_string();
         let guid = extract_guid(&text)
@@ -189,14 +231,15 @@ impl Tweak for PowerPlanTweak {
         {
             return TweakStatus::NotApplied;
         }
-        let ok_count = POWER_SETTINGS
+        let primary_settings = Self::effective_primary_settings();
+        let ok_count = primary_settings
             .iter()
             .filter(|s| Self::read_ac_index(&guid, s.subgroup, s.setting) == Some(s.value))
             .count();
-        if ok_count == POWER_SETTINGS.len() {
+        if ok_count == primary_settings.len() {
             TweakStatus::Applied
         } else {
-            TweakStatus::Partial(format!("{ok_count}/{} parâmetros", POWER_SETTINGS.len()))
+            TweakStatus::Partial(format!("{ok_count}/{} parametros", primary_settings.len()))
         }
     }
 
@@ -268,7 +311,8 @@ impl Tweak for PowerPlanTweak {
         .map_err(|e| format!("Falha ao serializar backup do plano: {e}"))?;
         let created_backup = backups.save_if_absent(self.meta.id, backup_payload)?;
 
-        for s in POWER_SETTINGS {
+        let primary_settings = Self::effective_primary_settings();
+        for s in &primary_settings {
             let val_str = s.value.to_string();
             if let Err(e) = run_hidden_checked(
                 "powercfg.exe",
@@ -316,7 +360,7 @@ impl Tweak for PowerPlanTweak {
 
         Ok(format!(
             "Plano '{PLAN_DISPLAY_NAME}' ({new_plan}) ativo com {} ajustes principais + {extra_ok}/{} extras.",
-            POWER_SETTINGS.len(),
+            primary_settings.len(),
             EXTRA_POWER_SETTINGS.len()
         ))
     }
@@ -383,21 +427,61 @@ impl DeviceWakeTweak {
         }
     }
 
+    fn strip_powercfg_numeric_suffix(device_name: &str) -> &str {
+        let trimmed = device_name.trim();
+        if let Some(open_paren) = trimmed.rfind(" (") {
+            let suffix = &trimmed[open_paren + 2..];
+            if let Some(digits) = suffix.strip_suffix(')') {
+                if !digits.is_empty() && digits.chars().all(|character| character.is_ascii_digit())
+                {
+                    return trimmed[..open_paren].trim();
+                }
+            }
+        }
+        trimmed
+    }
+
+    fn is_mouse_or_keyboard_wake_name(device_name: &str, kept_friendly_names: &[String]) -> bool {
+        let base_name = Self::strip_powercfg_numeric_suffix(device_name);
+        if kept_friendly_names
+            .iter()
+            .any(|kept| kept.eq_ignore_ascii_case(base_name) || kept.eq_ignore_ascii_case(device_name.trim()))
+        {
+            return true;
+        }
+        let lowercase_base = base_name.to_ascii_lowercase();
+        lowercase_base.contains("mouse")
+            || lowercase_base.contains("teclado")
+            || lowercase_base.contains("keyboard")
+    }
+
     fn query_non_hid_wake_devices() -> Result<Vec<String>, String> {
         let script = r#"
-$keep = @(Get-PnpDevice -PresentOnly -Class Mouse,Keyboard -ErrorAction SilentlyContinue | ForEach-Object { $_.FriendlyName })
+$keep = @(Get-PnpDevice -PresentOnly -Class Mouse,Keyboard -ErrorAction SilentlyContinue | ForEach-Object { $_.FriendlyName } | Where-Object { $_ })
 $armed = @(& powercfg.exe /devicequery wake_armed | ForEach-Object { $_.Trim() } | Where-Object {
-    $_ -and $_ -ne 'NONE' -and $_ -ne 'NENHUM' -and ($keep -notcontains $_)
+    $_ -and $_ -ne 'NONE' -and $_ -ne 'NENHUM'
 })
-if ($armed.Count) { ConvertTo-Json -InputObject @($armed) -Compress } else { '[]' }
+[pscustomobject]@{ keep = @($keep); armed = @($armed) } | ConvertTo-Json -Depth 3 -Compress
 "#;
         let out = run_powershell_checked(script)?;
-        let s = out.stdout.trim();
-        if s.is_empty() || s == "[]" {
+        let raw_output = out.stdout.trim();
+        if raw_output.is_empty() {
             return Ok(Vec::new());
         }
-        serde_json::from_str::<Vec<String>>(s)
-            .map_err(|e| format!("Falha ao interpretar wake_armed: {e}"))
+        #[derive(Deserialize)]
+        struct WakeQueryPayload {
+            #[serde(default)]
+            keep: Vec<String>,
+            #[serde(default)]
+            armed: Vec<String>,
+        }
+        let payload: WakeQueryPayload = serde_json::from_str(raw_output)
+            .map_err(|error| format!("Falha ao interpretar wake_armed: {error}"))?;
+        Ok(payload
+            .armed
+            .into_iter()
+            .filter(|device_name| !Self::is_mouse_or_keyboard_wake_name(device_name, &payload.keep))
+            .collect())
     }
 }
 
@@ -525,6 +609,10 @@ impl Tweak for HiberfilOffTweak {
         let enabled = Self::is_hibernate_enabled_reg();
         if !exists && !enabled {
             TweakStatus::Applied
+        } else if !enabled && exists {
+            TweakStatus::Partial(
+                "Hibernação desativada, mas hiberfil.sys ainda existe no disco (reaplique ou reinicie)".into(),
+            )
         } else {
             TweakStatus::NotApplied
         }
@@ -540,7 +628,31 @@ impl Tweak for HiberfilOffTweak {
             }
             return Err(e);
         }
-        Ok("Hibernação desativada e hiberfil.sys removido (powercfg /h off).".into())
+
+        // Quando HibernateEnabled ja estava 0 no registro mas C:\hiberfil.sys ficou orfao no disco,
+        // `powercfg /h off` sozinho sai com 0 sem apagar o arquivo. Alternar `on -> off` faz o kernel
+        // reassumir e remover o arquivo com seguranca.
+        if Self::hiberfil_path().exists() {
+            let enabled_temp = run_hidden_checked("powercfg.exe", &["/h", "on"], &[0]).is_ok();
+            let second_off = run_hidden_checked("powercfg.exe", &["/h", "off"], &[0]);
+            if enabled_temp {
+                if let Err(e) = second_off {
+                    if created {
+                        let _ = backups.remove(self.meta.id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        if Self::hiberfil_path().exists() {
+            Ok(
+                "Hibernação desativada; hiberfil.sys está em uso e será removido no próximo reinício."
+                    .into(),
+            )
+        } else {
+            Ok("Hibernação desativada e hiberfil.sys removido (powercfg /h off).".into())
+        }
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
@@ -698,5 +810,284 @@ impl Tweak for HybridCpuPcoreTweak {
         }
         run_hidden_checked("powercfg.exe", &["/setactive", &guid], &[0])?;
         Ok("Política híbrida restaurada para Automático (5).".into())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BalancedIoSettingSnapshot {
+    subgroup: String,
+    setting: String,
+    previous_ac_value: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BalancedIoBackup {
+    previous_active_scheme: String,
+    settings: Vec<BalancedIoSettingSnapshot>,
+}
+
+pub struct BalancedIoPowerTweak {
+    meta: TweakMeta,
+}
+
+impl BalancedIoPowerTweak {
+    pub fn new() -> Self {
+        let mut details: Vec<String> = vec![format!(
+            "Mantem plano Equilibrado nativo ({BALANCED_GUID}) ativo para compatibilidade total com Power Mode 'Melhor desempenho', Ryzen CPPC/X3D e Intel Thread Director"
+        )];
+        for setting_definition in BALANCED_IO_PRIMARY_SETTINGS {
+            details.push(format!(
+                "{} = {} (AC no plano Equilibrado)",
+                setting_definition.name, setting_definition.value
+            ));
+        }
+        for setting_definition in BALANCED_IO_EXTRA_SETTINGS {
+            details.push(format!(
+                "{} = {} (opcional/se suportado)",
+                setting_definition.name, setting_definition.value
+            ));
+        }
+        Self {
+            meta: TweakMeta {
+                id: "power.balanced_io_max",
+                name: "Plano Equilibrado Win11: Desativar economia PCIe ASPM, USB LPM, NVMe/AHCI Idle e Suspensao",
+                category: Category::Power,
+                risk: RiskLevel::Low,
+                requires_reboot: false,
+                requires_admin: true,
+                description: "Ativa o plano Equilibrado nativo do Windows 11 (necessario para o Power Mode Overlay 'Melhor desempenho', CPPC de Ryzen X3D e Intel Thread Director funcionarem) e desliga todas as armadilhas de latencia de barramento/armazenamento: PCIe ASPM=0, USB Selective Suspend=0, USB3 LPM=0, NVMe Idle/Latency/NOPPME=0, AHCI HIPM/DIPM=0, Wi-Fi Max Perf e suspensao automatica.",
+                details,
+            },
+        }
+    }
+}
+
+impl Tweak for BalancedIoPowerTweak {
+    fn meta(&self) -> &TweakMeta {
+        &self.meta
+    }
+
+    fn check(&self) -> TweakStatus {
+        let (active_guid, _) = match PowerPlanTweak::get_active_scheme_line() {
+            Ok(scheme_info) => scheme_info,
+            Err(error) => return TweakStatus::Error(error),
+        };
+        if !active_guid.eq_ignore_ascii_case(BALANCED_GUID) {
+            return TweakStatus::NotApplied;
+        }
+        let matched_count = BALANCED_IO_PRIMARY_SETTINGS
+            .iter()
+            .filter(|definition| {
+                PowerPlanTweak::read_ac_index(
+                    BALANCED_GUID,
+                    definition.subgroup,
+                    definition.setting,
+                ) == Some(definition.value)
+            })
+            .count();
+        if matched_count == BALANCED_IO_PRIMARY_SETTINGS.len() {
+            TweakStatus::Applied
+        } else if matched_count == 0 {
+            TweakStatus::NotApplied
+        } else {
+            TweakStatus::Partial(format!(
+                "{matched_count}/{} parametros I/O",
+                BALANCED_IO_PRIMARY_SETTINGS.len()
+            ))
+        }
+    }
+
+    fn apply(&self, backups: &BackupStore) -> Result<String, String> {
+        let (previous_active_scheme, _) = PowerPlanTweak::get_active_scheme_line()?;
+        let mut setting_snapshots = Vec::with_capacity(
+            BALANCED_IO_PRIMARY_SETTINGS.len() + BALANCED_IO_EXTRA_SETTINGS.len(),
+        );
+        for definition in BALANCED_IO_PRIMARY_SETTINGS
+            .iter()
+            .chain(BALANCED_IO_EXTRA_SETTINGS.iter())
+        {
+            setting_snapshots.push(BalancedIoSettingSnapshot {
+                subgroup: definition.subgroup.to_string(),
+                setting: definition.setting.to_string(),
+                previous_ac_value: PowerPlanTweak::read_ac_index(
+                    BALANCED_GUID,
+                    definition.subgroup,
+                    definition.setting,
+                ),
+            });
+        }
+
+        let backup_payload = serde_json::to_value(&BalancedIoBackup {
+            previous_active_scheme,
+            settings: setting_snapshots.clone(),
+        })
+        .map_err(|error| format!("Falha ao serializar backup do plano Equilibrado: {error}"))?;
+        let created_backup = backups.save_if_absent(self.meta.id, backup_payload)?;
+
+        for definition in BALANCED_IO_PRIMARY_SETTINGS {
+            let value_text = definition.value.to_string();
+            if let Err(apply_error) = run_hidden_checked(
+                "powercfg.exe",
+                &[
+                    "/setacvalueindex",
+                    BALANCED_GUID,
+                    definition.subgroup,
+                    definition.setting,
+                    &value_text,
+                ],
+                &[0],
+            ) {
+                for saved in &setting_snapshots {
+                    if let Some(previous_value) = saved.previous_ac_value {
+                        let previous_text = previous_value.to_string();
+                        let _ = run_hidden_checked(
+                            "powercfg.exe",
+                            &[
+                                "/setacvalueindex",
+                                BALANCED_GUID,
+                                &saved.subgroup,
+                                &saved.setting,
+                                &previous_text,
+                            ],
+                            &[0],
+                        );
+                    }
+                }
+                if created_backup {
+                    let _ = backups.remove(self.meta.id);
+                }
+                return Err(apply_error);
+            }
+        }
+
+        let mut extra_applied_count = 0usize;
+        for definition in BALANCED_IO_EXTRA_SETTINGS {
+            let value_text = definition.value.to_string();
+            if run_hidden_checked(
+                "powercfg.exe",
+                &[
+                    "/setacvalueindex",
+                    BALANCED_GUID,
+                    definition.subgroup,
+                    definition.setting,
+                    &value_text,
+                ],
+                &[0],
+            )
+            .is_ok()
+            {
+                extra_applied_count += 1;
+            }
+        }
+
+        run_hidden_checked("powercfg.exe", &["/setactive", BALANCED_GUID], &[0])?;
+        Ok(format!(
+            "Plano Equilibrado ({BALANCED_GUID}) ativo com {} ajustes I/O principais + {extra_applied_count}/{} extras.",
+            BALANCED_IO_PRIMARY_SETTINGS.len(),
+            BALANCED_IO_EXTRA_SETTINGS.len()
+        ))
+    }
+
+    fn revert(&self, backups: &BackupStore) -> Result<String, String> {
+        let Some(record) = backups.load(self.meta.id)? else {
+            return Err("Nenhum backup encontrado para power.balanced_io_max.".into());
+        };
+        let parsed_backup: BalancedIoBackup = serde_json::from_value(record.data)
+            .map_err(|error| format!("Backup invalido: {error}"))?;
+        for saved in &parsed_backup.settings {
+            if let Some(previous_value) = saved.previous_ac_value {
+                let previous_text = previous_value.to_string();
+                let _ = run_hidden_checked(
+                    "powercfg.exe",
+                    &[
+                        "/setacvalueindex",
+                        BALANCED_GUID,
+                        &saved.subgroup,
+                        &saved.setting,
+                        &previous_text,
+                    ],
+                    &[0],
+                );
+            }
+        }
+        let target_scheme = if run_hidden_checked("powercfg.exe", &["/list"], &[0])
+            .map(|output| {
+                output
+                    .stdout
+                    .to_ascii_lowercase()
+                    .contains(&parsed_backup.previous_active_scheme.to_ascii_lowercase())
+            })
+            .unwrap_or(false)
+        {
+            parsed_backup.previous_active_scheme
+        } else {
+            BALANCED_GUID.to_string()
+        };
+        run_hidden_checked("powercfg.exe", &["/setactive", &target_scheme], &[0])?;
+        backups.remove(self.meta.id)?;
+        Ok(format!(
+            "Parametros I/O do plano Equilibrado restaurados (plano ativo: {target_scheme})."
+        ))
+    }
+
+    fn can_reset_default(&self) -> bool {
+        true
+    }
+
+    fn reset_to_default(&self) -> Result<String, String> {
+        let defaults: &[(&str, &str, &str)] = &[
+            (SUB_PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", "2"),
+            (SUB_USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", "1"),
+            (SUB_USB, "d4e98f31-5ffe-4ce1-be31-1b38b384c009", "2"),
+            (SUB_DISK, "d639518a-e56d-4345-8af2-b9f32fb26109", "200"),
+            (SUB_DISK, "fc95af4d-40e7-4b6d-835a-56d131dbc80e", "0"),
+            (SUB_DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", "1200"),
+            (SUB_SLEEP, "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", "1800"),
+            (SUB_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", "600"),
+        ];
+        for &(subgroup, setting, default_value) in defaults {
+            let _ = run_hidden_checked(
+                "powercfg.exe",
+                &[
+                    "/setacvalueindex",
+                    BALANCED_GUID,
+                    subgroup,
+                    setting,
+                    default_value,
+                ],
+                &[0],
+            );
+        }
+        run_hidden_checked("powercfg.exe", &["/setactive", BALANCED_GUID], &[0])?;
+        Ok("Plano Equilibrado restaurado aos tempos padrao do Windows.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceWakeTweak;
+
+    #[test]
+    fn device_wake_filter_preserves_numbered_mouse_and_keyboard_entries() {
+        let kept = vec![
+            "Mouse compativel com HID".to_string(),
+            "Dispositivo de teclado HID".to_string(),
+        ];
+        assert!(DeviceWakeTweak::is_mouse_or_keyboard_wake_name(
+            "Mouse compativel com HID (001)",
+            &kept
+        ));
+        assert!(DeviceWakeTweak::is_mouse_or_keyboard_wake_name(
+            "Dispositivo de teclado HID (007)",
+            &kept
+        ));
+        assert!(DeviceWakeTweak::is_mouse_or_keyboard_wake_name(
+            "HID Keyboard Device (002)",
+            &[]
+        ));
+        assert!(!DeviceWakeTweak::is_mouse_or_keyboard_wake_name(
+            "Intel(R) Ethernet Controller I226-V",
+            &kept
+        ));
     }
 }

@@ -19,19 +19,28 @@ pub struct NicRssTweak {
     meta: TweakMeta,
 }
 
+pub fn recommended_rss_base_and_count(logical_processor_count: usize) -> Option<(u32, u32)> {
+    if logical_processor_count < 4 {
+        return None;
+    }
+    let group_zero_processors = logical_processor_count.min(64);
+    let base_processor_number = (group_zero_processors - 2) as u32;
+    Some((base_processor_number, 2))
+}
+
 impl NicRssTweak {
     pub fn new() -> Self {
         Self {
             meta: TweakMeta {
                 id: "net.rss_cpu2",
-                name: "Rede: RSS fora do nucleo 0 (CPU base 2, 2 CPUs, 2 filas)",
+                name: "Rede: Isolar RSS nos ultimos nucleos (fora do CPU 0 e dos nucleos principais do jogo)",
                 category: Category::Network,
                 risk: RiskLevel::Low,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Configura Receive Side Scaling dos adaptadores fisicos para iniciar no CPU 2 com 2 CPUs e 2 filas (PC-Tuning: para a placa de rede, o RSS base CPU basta para tirar o DPC do CPU 0). Nao mexe na Interrupt Moderation: isso fica so com net.nic_interrupt_moderation_off, sem conflito entre os dois.",
+                description: "Configura Receive Side Scaling dos adaptadores fisicos para usar os 2 ultimos threads logicos do processador com 2 filas (ex.: CPUs 14-15 em 8C/16T, ou CCD1/E-cores em CPUs maiores), afastando ISRs/DPCs de rede tanto do CPU 0 (GPU) quanto dos primeiros nucleos fisicos usados pelas threads principais do jogo.",
                 details: vec![
-                    "Set-NetAdapterRss: Enabled=True, BaseProcessorNumber=2, MaxProcessors=2".into(),
+                    "Set-NetAdapterRss: Enabled=True, BaseProcessorNumber=(threads-2), MaxProcessors=2".into(),
                     "*NumRssQueues=2 (se suportado pelo driver)".into(),
                 ],
             },
@@ -45,14 +54,24 @@ impl Tweak for NicRssTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let script = r#"
-$phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' } | ForEach-Object { $_.Name })
-$rss = @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object { $phys -contains $_.Name })
-if (-not $rss.Count) { Write-Output 'NONE'; exit 0 }
-$ok = @($rss | Where-Object { $_.Enabled -and $_.BaseProcessorNumber -eq 2 -and $_.MaxProcessors -eq 2 }).Count
+        let topology = crate::sys::cpu::detect_cpu_topology();
+        let Some((target_base_processor, target_max_processors)) =
+            recommended_rss_base_and_count(topology.logical_count)
+        else {
+            return TweakStatus::NotApplicable(
+                "Requer 4 ou mais threads logicos para isolar RSS".into(),
+            );
+        };
+        let script = format!(
+            r#"
+$phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -ne 'Not Present' }} | ForEach-Object {{ $_.Name }})
+$rss = @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object {{ $phys -contains $_.Name }})
+if (-not $rss.Count) {{ Write-Output 'NONE'; exit 0 }}
+$ok = @($rss | Where-Object {{ $_.Enabled -and $_.BaseProcessorNumber -eq {target_base_processor} -and $_.MaxProcessors -eq {target_max_processors} }}).Count
 Write-Output "$ok/$($rss.Count)"
-"#;
-        match run_powershell_checked(script) {
+"#
+        );
+        match run_powershell_checked(&script) {
             Ok(out) => {
                 let s = out.stdout.trim();
                 if s == "NONE" {
@@ -78,6 +97,12 @@ Write-Output "$ok/$($rss.Count)"
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
+        let topology = crate::sys::cpu::detect_cpu_topology();
+        let Some((target_base_processor, target_max_processors)) =
+            recommended_rss_base_and_count(topology.logical_count)
+        else {
+            return Err("CPU com menos de 4 threads logicos; RSS mantido no padrao.".into());
+        };
         let query_script = r#"
 $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' } | ForEach-Object { $_.Name })
 $rss = @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object { $phys -contains $_.Name })
@@ -104,33 +129,37 @@ if ($rows) { ConvertTo-Json -InputObject @($rows) -Compress } else { '[]' }
 
         let json = serde_json::to_value(&rows)
             .map_err(|e| format!("Falha ao serializar backup RSS: {e}"))?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry["name"].as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
-        let apply_script = r#"
-$phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Not Present' } | ForEach-Object { $_.Name })
-$rss = @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object { $phys -contains $_.Name })
+        let apply_script = format!(
+            r#"
+$phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -ne 'Not Present' }} | ForEach-Object {{ $_.Name }})
+$rss = @(Get-NetAdapterRss -ErrorAction SilentlyContinue | Where-Object {{ $phys -contains $_.Name }})
 $msgs = @()
-foreach ($a in $rss) {
+foreach ($a in $rss) {{
     $origMod = Get-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*InterruptModeration' -ErrorAction SilentlyContinue
     $q = Get-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*NumRssQueues' -ErrorAction SilentlyContinue
-    try {
-        $args2 = @{ Name=$a.Name; Enabled=$true; BaseProcessorNumber=2; MaxProcessors=2; NoRestart=$true; ErrorAction='Stop' }
-        if ($q -and ($q.ValidRegistryValues -contains '2')) { $args2.NumberOfReceiveQueues = 2 }
+    try {{
+        $args2 = @{{ Name=$a.Name; Enabled=$true; BaseProcessorNumber={target_base_processor}; MaxProcessors={target_max_processors}; NoRestart=$true; ErrorAction='Stop' }}
+        if ($q -and ($q.ValidRegistryValues -contains '2')) {{ $args2.NumberOfReceiveQueues = 2 }}
         Set-NetAdapterRss @args2
-        $msgs += "$($a.Name): RSS base 2 / 2 CPUs"
-    } catch {
+        $msgs += "$($a.Name): RSS base {target_base_processor} / {target_max_processors} CPUs"
+    }} catch {{
         $err = $_.Exception.Message
-        try {
+        try {{
             Set-NetAdapterRss -Name $a.Name -Enabled $a.Enabled -BaseProcessorNumber $a.BaseProcessorNumber -MaxProcessors $a.MaxProcessors -NoRestart -ErrorAction SilentlyContinue
-            if ($origMod) { Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*InterruptModeration' -RegistryValue $origMod.RegistryValue -NoRestart -ErrorAction SilentlyContinue }
-            if ($q) { Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*NumRssQueues' -RegistryValue $q.RegistryValue -NoRestart -ErrorAction SilentlyContinue }
-        } catch {}
+            if ($origMod) {{ Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*InterruptModeration' -RegistryValue $origMod.RegistryValue -NoRestart -ErrorAction SilentlyContinue }}
+            if ($q) {{ Set-NetAdapterAdvancedProperty -Name $a.Name -RegistryKeyword '*NumRssQueues' -RegistryValue $q.RegistryValue -NoRestart -ErrorAction SilentlyContinue }}
+        }} catch {{}}
         throw "$($a.Name): $err"
-    }
-}
+    }}
+}}
 Write-Output ($msgs -join '; ')
-"#;
-        match run_powershell_checked(apply_script) {
+"#
+        );
+        match run_powershell_checked(&apply_script) {
             Ok(res) => Ok(res.stdout.trim().to_string()),
             Err(e) => {
                 if created {
@@ -306,7 +335,13 @@ if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Compress }} else {{ '[]' }}
             return Ok("Nenhuma propriedade WOL/EEE encontrada para ajustar.".into());
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            format!(
+                "{}|{}",
+                entry["nic"].as_str().unwrap_or("").to_ascii_lowercase(),
+                entry["key"].as_str().unwrap_or("").to_ascii_lowercase()
+            )
+        })?;
 
         let apply = format!(
             r#"
@@ -479,7 +514,13 @@ if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Compress }} else {{ '[]' }}
             return Ok("Todos os bindings alvo já estavam desativados.".into());
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            format!(
+                "{}|{}",
+                entry["nic"].as_str().unwrap_or("").to_ascii_lowercase(),
+                entry["component"].as_str().unwrap_or("").to_ascii_lowercase()
+            )
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -1119,7 +1160,13 @@ if ($rows) { ConvertTo-Json -InputObject @($rows) -Compress } else { '[]' }
             return Ok("Nenhum adaptador expõe *InterruptModeration.".into());
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            format!(
+                "{}|{}",
+                entry["nic"].as_str().unwrap_or("").to_ascii_lowercase(),
+                entry["key"].as_str().unwrap_or("").to_ascii_lowercase()
+            )
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -1615,7 +1662,13 @@ if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Compress }} else {{ '[]' }}
             return Ok("Nenhuma propriedade LSO v2 / USO encontrada para ajustar.".into());
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            format!(
+                "{}|{}",
+                entry["nic"].as_str().unwrap_or("").to_ascii_lowercase(),
+                entry["key"].as_str().unwrap_or("").to_ascii_lowercase()
+            )
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -1700,5 +1753,22 @@ foreach ($n in $nics) {{
         );
         run_powershell_checked(&script)?;
         Ok("LSO v2 / USO restaurado para o padrão (1).".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recommended_rss_base_and_count;
+
+    #[test]
+    fn recommended_rss_places_queues_on_last_logical_processors_away_from_core_zero() {
+        assert_eq!(recommended_rss_base_and_count(1), None);
+        assert_eq!(recommended_rss_base_and_count(2), None);
+        assert_eq!(recommended_rss_base_and_count(4), Some((2, 2)));
+        assert_eq!(recommended_rss_base_and_count(8), Some((6, 2)));
+        assert_eq!(recommended_rss_base_and_count(16), Some((14, 2)));
+        assert_eq!(recommended_rss_base_and_count(24), Some((22, 2)));
+        assert_eq!(recommended_rss_base_and_count(32), Some((30, 2)));
+        assert_eq!(recommended_rss_base_and_count(128), Some((62, 2)));
     }
 }

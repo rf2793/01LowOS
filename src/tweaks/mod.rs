@@ -1,5 +1,6 @@
 pub mod advanced;
 pub mod catalog;
+pub mod cooperative_game_mode;
 pub mod network;
 pub mod nvidia_drs;
 pub mod power;

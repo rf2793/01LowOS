@@ -47,12 +47,46 @@ pub const QUALITY_ENHANCEMENTS_ID: u32 = 0x00CE_2691; // "Texture filtering - Qu
 /// (id, valor alvo, rotulo)
 pub type DrsTarget = (u32, u32, &'static str);
 
-/// Low Latency "On" = 1 quadro pre-renderizado; PREFER_MAX = 1;
-/// tamanho maximo do cache = PS_SHADERDISKCACHE_MAX_SIZE_MAX (0xffffffff, "Unlimited").
+/// Desempenho maximo e cache de shaders ilimitado: seguro para todos os jogos e incluido no Preset Seguro.
+pub const POWER_AND_SHADER_TARGETS: &[DrsTarget] = &[
+    (
+        PREFERRED_PSTATE_ID,
+        1,
+        "Power management mode = Prefer maximum performance",
+    ),
+    (
+        PS_SHADERDISKCACHE_MAX_SIZE_ID,
+        0xFFFF_FFFF,
+        "Shader Cache Size = Unlimited",
+    ),
+];
+
+/// Low Latency "On" = 1 quadro pre-renderizado (opcional: reduz input lag em GPU-bound;
+/// em jogos com NVIDIA Reflex o proprio Reflex assume; em jogos DX11 muito CPU-bound a fila padrao pode dar 1% low maior).
+pub const LOW_LATENCY_TARGETS: &[DrsTarget] = &[(
+    PRERENDERLIMIT_ID,
+    1,
+    "Low Latency Mode = On (1 quadro pre-renderizado)",
+)];
+
+/// Lista completa combinada para testes de roundtrip do driver.
+#[cfg(test)]
 pub const TARGETS: &[DrsTarget] = &[
-    (PRERENDERLIMIT_ID, 1, "Low Latency Mode = On (1 quadro pre-renderizado)"),
-    (PREFERRED_PSTATE_ID, 1, "Power management mode = Prefer maximum performance"),
-    (PS_SHADERDISKCACHE_MAX_SIZE_ID, 0xFFFF_FFFF, "Shader Cache Size = Unlimited"),
+    (
+        PRERENDERLIMIT_ID,
+        1,
+        "Low Latency Mode = On (1 quadro pre-renderizado)",
+    ),
+    (
+        PREFERRED_PSTATE_ID,
+        1,
+        "Power management mode = Prefer maximum performance",
+    ),
+    (
+        PS_SHADERDISKCACHE_MAX_SIZE_ID,
+        0xFFFF_FFFF,
+        "Shader Cache Size = Unlimited",
+    ),
 ];
 
 /// QUALITY_ENHANCEMENTS_HIGHPERFORMANCE = 0x14 (padrao QUALITY = 0).
@@ -322,18 +356,35 @@ impl NvidiaDrsProfileTweak {
         }
     }
 
+    /// Seguro para todos os jogos (Preset Seguro): trava clock sob carga 3D e evita stutter de recompilacao de shaders.
+    pub fn power_and_shader_cache() -> Self {
+        Self {
+            targets: POWER_AND_SHADER_TARGETS,
+            meta: TweakMeta {
+                id: "gpu.nvidia_power_shader_cache",
+                name: "GPU NVIDIA: Desempenho maximo e Cache de Shaders Ilimitado (NVAPI DRS)",
+                category: Category::GpuLatency,
+                risk: RiskLevel::Low,
+                requires_reboot: false,
+                requires_admin: true,
+                description: "Grava no perfil global do driver NVIDIA via NVAPI oficial: Power management mode = Prefer maximum performance (evita quedas de clock P-state durante partidas) e Shader Cache Size = Unlimited (elimina stutters de despejo/recompilacao de shaders do limite padrao de 4 GB em jogos DX12/UE5). Marca N/A automaticamente em PCs sem GPU NVIDIA.",
+                details: details_for(POWER_AND_SHADER_TARGETS),
+            },
+        }
+    }
+
     pub fn new() -> Self {
         Self {
-            targets: TARGETS,
+            targets: LOW_LATENCY_TARGETS,
             meta: TweakMeta {
                 id: "gpu.nvidia_profile_latency",
-                name: "GPU NVIDIA: Perfil global do driver (Low Latency On, desempenho maximo, cache de shader ilimitado)",
+                name: "GPU NVIDIA: Low Latency Mode = On (1 quadro pre-renderizado, opcional)",
                 category: Category::GpuLatency,
                 risk: RiskLevel::Medium,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Grava no perfil global do driver (o mesmo de Painel de Controle NVIDIA > Configuracoes globais) os valores do guia PC-Tuning: Low Latency Mode On (1 quadro pre-renderizado; jogos com NVIDIA Reflex ignoram), Power management mode = Prefer maximum performance, Shader Cache Size = Unlimited. (Ansel nao entra: drivers atuais nao suportam mais o setting.) Usa a NVAPI oficial carregada de System32; nada e injetado em jogos. Backup dos valores originais; o revert volta cada um ao valor anterior ou ao padrao do driver.",
-                details: details_for(TARGETS),
+                description: "Grava Maximum pre-rendered frames = 1 (Low Latency Mode = On) no perfil global NVIDIA via NVAPI. Reduz a fila de quadros e o input lag quando a GPU esta acima de 95% de uso (jogos com NVIDIA Reflex assumem o controle automaticamente). Opcional fora do Preset Seguro: em jogos antigos DX11 fortemente limitados por CPU, manter a fila padrao do driver pode entregar 1% low ligeiramente maior (PC-Tuning docs/configure-nvidia.md).",
+                details: details_for(LOW_LATENCY_TARGETS),
             },
         }
     }
@@ -459,6 +510,21 @@ mod tests {
         assert_eq!(TARGETS[0].1, 1); // PRERENDERLIMIT = 1
         assert_eq!(TARGETS[1].1, 1); // PREFERRED_PSTATE_PREFER_MAX
         assert_eq!(TARGETS[2].1, 0xFFFF_FFFF); // PS_SHADERDISKCACHE_MAX_SIZE_MAX
+        assert_eq!(
+            POWER_AND_SHADER_TARGETS,
+            &[
+                (PREFERRED_PSTATE_ID, 1, POWER_AND_SHADER_TARGETS[0].2),
+                (
+                    PS_SHADERDISKCACHE_MAX_SIZE_ID,
+                    0xFFFF_FFFF,
+                    POWER_AND_SHADER_TARGETS[1].2
+                ),
+            ]
+        );
+        assert_eq!(
+            LOW_LATENCY_TARGETS,
+            &[(PRERENDERLIMIT_ID, 1, LOW_LATENCY_TARGETS[0].2)]
+        );
         assert_eq!(TEXTURE_QUALITY_TARGETS, &[(QUALITY_ENHANCEMENTS_ID, 0x14, TEXTURE_QUALITY_TARGETS[0].2)]);
     }
 

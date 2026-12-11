@@ -285,14 +285,21 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!app.checking_all, egui::Button::new("Selecionar todas"))
-            .on_hover_text("Marca todas as otimizações visíveis aplicáveis (respeita os filtros ativos).")
+            .on_hover_text("Marca todas as otimizacoes visiveis aplicaveis, exceto o plano customizado opcional power.plan_01lowos quando power.balanced_io_max esta visivel (evita conflito de plano de energia).")
             .on_disabled_hover_text("Aguarde a verificação inicial terminar...")
             .clicked()
         {
+            let balanced_plan_visible = visible_ids
+                .iter()
+                .any(|(id, _, is_na)| id == "power.balanced_io_max" && !*is_na);
             for (id, _, is_na) in &visible_ids {
-                if !*is_na {
-                    app.selected_tweaks.insert(id.clone());
+                if *is_na {
+                    continue;
                 }
+                if balanced_plan_visible && id == "power.plan_01lowos" {
+                    continue;
+                }
+                app.selected_tweaks.insert(id.clone());
             }
         }
         if ui

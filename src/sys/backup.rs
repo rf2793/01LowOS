@@ -159,6 +159,69 @@ impl BackupStore {
         Ok((false, added))
     }
 
+    /// Para backups no formato de lista raiz `[item1, item2, ...]`: cria o backup se nao
+    /// existir; se existir, preserva o estado original dos itens ja registrados e acrescenta
+    /// apenas itens novos identificados por `key_of(item)`.
+    pub fn save_or_merge_array<F>(
+        &self,
+        tweak_id: &str,
+        data: serde_json::Value,
+        key_of: F,
+    ) -> Result<(bool, usize), String>
+    where
+        F: Fn(&serde_json::Value) -> String,
+    {
+        let Some(mut existing_record) = self.load(tweak_id)? else {
+            return self
+                .save_if_absent(tweak_id, data)
+                .map(|created_now| (created_now, 0));
+        };
+        let (Some(saved_array), Some(incoming_array)) =
+            (existing_record.data.as_array_mut(), data.as_array())
+        else {
+            return Err(format!(
+                "Backup de {tweak_id} nao possui formato de array raiz."
+            ));
+        };
+        let mut added_count = 0usize;
+        for incoming_item in incoming_array {
+            let incoming_key = key_of(incoming_item);
+            if !saved_array
+                .iter()
+                .any(|saved_item| key_of(saved_item) == incoming_key)
+            {
+                saved_array.push(incoming_item.clone());
+                added_count += 1;
+            }
+        }
+        if added_count > 0 {
+            Self::write_record(&self.record_path(tweak_id), &existing_record)?;
+        }
+        Ok((false, added_count))
+    }
+
+    /// Migra um backup legado no formato de array raiz `[...]` para um objeto de secoes
+    /// `{ legacy_section_name: [...] }`, preservando `created_at` e todos os itens originais.
+    /// Se o backup nao existir ou ja estiver no formato de objeto, nao altera o arquivo.
+    pub fn migrate_array_to_section(
+        &self,
+        tweak_id: &str,
+        legacy_section_name: &str,
+    ) -> Result<bool, String> {
+        let Some(mut existing_record) = self.load(tweak_id)? else {
+            return Ok(false);
+        };
+        if !existing_record.data.is_array() {
+            return Ok(false);
+        }
+        let legacy_items = existing_record.data;
+        let mut sections = serde_json::Map::new();
+        sections.insert(legacy_section_name.to_string(), legacy_items);
+        existing_record.data = serde_json::Value::Object(sections);
+        Self::write_record(&self.record_path(tweak_id), &existing_record)?;
+        Ok(true)
+    }
+
     pub fn load(&self, tweak_id: &str) -> Result<Option<BackupRecord>, String> {
         let path = self.record_path(tweak_id);
         if !path.exists() {
@@ -265,5 +328,114 @@ mod tests {
         assert_eq!(data["servicos"][1]["Name"], "B");
         assert_eq!(data["tarefas"][0]["Name"], "T1");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_array_keeps_original_items_and_adds_new_ones() {
+        let temporary_directory = std::env::temp_dir().join(format!(
+            "01lowos_backup_merge_array_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temporary_directory);
+        let store = BackupStore::with_dir(temporary_directory.clone());
+        let key_selector = |value: &serde_json::Value| {
+            value["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+
+        let first_payload = json!([{"name": "SvcA", "start": 2}]);
+        assert_eq!(
+            store
+                .save_or_merge_array("svc.test", first_payload, key_selector)
+                .unwrap(),
+            (true, 0)
+        );
+
+        let second_payload = json!([
+            {"name": "svca", "start": 4},
+            {"name": "SvcB", "start": 3}
+        ]);
+        assert_eq!(
+            store
+                .save_or_merge_array("svc.test", second_payload.clone(), key_selector)
+                .unwrap(),
+            (false, 1)
+        );
+        assert_eq!(
+            store
+                .save_or_merge_array("svc.test", second_payload, key_selector)
+                .unwrap(),
+            (false, 0)
+        );
+
+        let saved_data = store.load("svc.test").unwrap().unwrap().data;
+        let saved_items = saved_data.as_array().unwrap();
+        assert_eq!(saved_items.len(), 2);
+        assert_eq!(saved_items[0]["start"], 2);
+        assert_eq!(saved_items[1]["name"], "SvcB");
+        let _ = fs::remove_dir_all(&temporary_directory);
+    }
+
+    #[test]
+    fn migrate_array_to_section_preserves_legacy_items_for_subsequent_merge() {
+        let temporary_directory = std::env::temp_dir().join(format!(
+            "01lowos_backup_migrate_section_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temporary_directory);
+        let store = BackupStore::with_dir(temporary_directory.clone());
+
+        let legacy_payload = json!([{"subkey": "A", "name": "PnPCapabilities", "value": 0}]);
+        assert!(store.save_if_absent("net.test", legacy_payload).unwrap());
+        let original_created_at = store.load("net.test").unwrap().unwrap().created_at;
+
+        assert!(store
+            .migrate_array_to_section("net.test", "registry_entries")
+            .unwrap());
+        assert!(!store
+            .migrate_array_to_section("net.test", "registry_entries")
+            .unwrap());
+
+        let incoming_payload = json!({
+            "registry_entries": [
+                {"subkey": "a", "name": "PnPCapabilities", "value": 16},
+                {"subkey": "B", "name": "PnPCapabilities", "value": 0}
+            ],
+            "wmi_entries": [
+                {"instance_name": "PCI\\VEN_8086_0", "enabled": true}
+            ]
+        });
+        let (created_now, added_count) = store
+            .save_or_merge_lists("net.test", incoming_payload, |section, item| {
+                if section == "registry_entries" {
+                    format!(
+                        "{}|{}",
+                        item["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                        item["name"].as_str().unwrap_or("").to_ascii_lowercase()
+                    )
+                } else {
+                    item["instance_name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                }
+            })
+            .unwrap();
+        assert!(!created_now);
+        assert_eq!(added_count, 2);
+
+        let updated_record = store.load("net.test").unwrap().unwrap();
+        assert_eq!(updated_record.created_at, original_created_at);
+        let saved_registry = updated_record.data["registry_entries"].as_array().unwrap();
+        assert_eq!(saved_registry.len(), 2);
+        assert_eq!(saved_registry[0]["value"], 0);
+        assert_eq!(saved_registry[1]["subkey"], "B");
+        assert_eq!(
+            updated_record.data["wmi_entries"].as_array().unwrap().len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&temporary_directory);
     }
 }

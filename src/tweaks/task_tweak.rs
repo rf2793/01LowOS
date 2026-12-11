@@ -312,7 +312,13 @@ foreach ($x in $list) {{
         if !out.disabled.is_empty() {
             let json = serde_json::to_value(&out.disabled)
                 .map_err(|e| format!("Falha ao serializar tarefas: {e}"))?;
-            let _ = backups.save_if_absent(self.meta.id, json)?;
+            let _ = backups.save_or_merge_array(self.meta.id, json, |entry| {
+                format!(
+                    "{}{}",
+                    entry["path"].as_str().unwrap_or("").to_ascii_lowercase(),
+                    entry["name"].as_str().unwrap_or("").to_ascii_lowercase()
+                )
+            })?;
         }
 
         if !out.fail.is_empty() {

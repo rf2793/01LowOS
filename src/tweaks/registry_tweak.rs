@@ -163,7 +163,7 @@ impl RegistryTweak {
         Ok(snap)
     }
 
-    fn restore_snapshot(snapshot: &[RegSnapshotEntry]) -> Result<(), String> {
+    pub fn restore_snapshot(snapshot: &[RegSnapshotEntry]) -> Result<(), String> {
         let mut errors = Vec::new();
         for entry in snapshot {
             if let Ok(cur) = read_value(entry.hive, &entry.subkey, &entry.name) {
@@ -212,13 +212,16 @@ impl RegistryTweak {
                 if op.use_backup_restore {
                     write_value_backup_restore(op.hive, &op.subkey, &op.name, val)
                         .or_else(|_| write_value(op.hive, &op.subkey, &op.name, val))?;
+                } else if op.optional {
+                    write_value(op.hive, &op.subkey, &op.name, val)
+                        .or_else(|_| write_value_backup_restore(op.hive, &op.subkey, &op.name, val))?;
                 } else {
                     write_value(op.hive, &op.subkey, &op.name, val)?;
                 }
                 let actual = read_value(op.hive, &op.subkey, &op.name)?;
                 if actual.as_ref() != Some(val) {
                     return Err(format!(
-                        "Verificação pós-gravação falhou em {}\\{}\\{}",
+                        "Verificacao pos-gravacao falhou em {}\\{}\\{}",
                         op.hive.display_prefix(),
                         op.subkey,
                         op.name
@@ -229,13 +232,16 @@ impl RegistryTweak {
                 if op.use_backup_restore {
                     delete_value_backup_restore(op.hive, &op.subkey, &op.name)
                         .or_else(|_| delete_value(op.hive, &op.subkey, &op.name))?;
+                } else if op.optional {
+                    delete_value(op.hive, &op.subkey, &op.name)
+                        .or_else(|_| delete_value_backup_restore(op.hive, &op.subkey, &op.name))?;
                 } else {
                     delete_value(op.hive, &op.subkey, &op.name)?;
                 }
                 let actual = read_value(op.hive, &op.subkey, &op.name)?;
                 if actual.is_some() {
                     return Err(format!(
-                        "Valor residual após remoção em {}\\{}\\{}",
+                        "Valor residual apos remocao em {}\\{}\\{}",
                         op.hive.display_prefix(),
                         op.subkey,
                         op.name
@@ -244,6 +250,51 @@ impl RegistryTweak {
             }
         }
         Ok(())
+    }
+
+    pub fn save_or_merge_snapshot(
+        tweak_id: &str,
+        snapshot: Vec<RegSnapshotEntry>,
+        backups: &BackupStore,
+    ) -> Result<(bool, Vec<RegSnapshotEntry>), String> {
+        let snapshot_json = serde_json::to_value(&snapshot)
+            .map_err(|error| format!("Falha ao serializar snapshot: {error}"))?;
+        let (created_backup, _) = backups.save_or_merge_array(tweak_id, snapshot_json, |entry| {
+            format!(
+                "{}\\{}\\{}",
+                entry["hive"].as_str().unwrap_or(""),
+                entry["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                entry["name"].as_str().unwrap_or("").to_ascii_lowercase()
+            )
+        })?;
+        let rollback_snapshot = if created_backup {
+            snapshot
+        } else {
+            backups
+                .load(tweak_id)?
+                .and_then(|record| serde_json::from_value::<Vec<RegSnapshotEntry>>(record.data).ok())
+                .unwrap_or(snapshot)
+        };
+        Ok((created_backup, rollback_snapshot))
+    }
+
+    pub fn rollback_snapshot_on_error(
+        tweak_id: &str,
+        created_backup: bool,
+        rollback_snapshot: &[RegSnapshotEntry],
+        backups: &BackupStore,
+        primary_error: String,
+    ) -> String {
+        let rollback_result = Self::restore_snapshot(rollback_snapshot);
+        if created_backup && rollback_result.is_ok() {
+            let _ = backups.remove(tweak_id);
+        }
+        match rollback_result {
+            Ok(()) => format!("{primary_error} (reversao automatica concluida)"),
+            Err(rollback_error) => {
+                format!("{primary_error}; falha tambem no rollback: {rollback_error}")
+            }
+        }
     }
 
     pub fn revert_backup_id(id: &str, backups: &BackupStore) -> Result<String, String> {
@@ -267,55 +318,63 @@ impl Tweak for RegistryTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let has_mandatory = self.ops.iter().any(|op| !op.optional);
-        let relevant: Vec<&RegOp> = if has_mandatory {
-            self.ops.iter().filter(|op| !op.optional).collect()
-        } else {
-            self.ops.iter().collect()
-        };
+        let total = self.ops.len();
+        if total == 0 {
+            return TweakStatus::NotApplicable("Sem operacoes".into());
+        }
 
-        let mut matched = 0usize;
-        let total = relevant.len();
-        for op in &relevant {
-            match read_value(op.hive, &op.subkey, &op.name) {
-                Ok(current) => {
-                    let ok = match &op.target {
-                        RegTarget::Set(expected) => current.as_ref() == Some(expected),
-                        RegTarget::Delete => current.is_none(),
+        let mut mandatory_matched = 0usize;
+        let mut mandatory_total = 0usize;
+        let mut optional_matched = 0usize;
+        let mut optional_total = 0usize;
+
+        for operation in &self.ops {
+            match read_value(operation.hive, &operation.subkey, &operation.name) {
+                Ok(current_value) => {
+                    let is_matched = match &operation.target {
+                        RegTarget::Set(expected_value) => {
+                            current_value.as_ref() == Some(expected_value)
+                        }
+                        RegTarget::Delete => current_value.is_none(),
                     };
-                    if ok {
-                        matched += 1;
+                    if operation.optional {
+                        optional_total += 1;
+                        if is_matched {
+                            optional_matched += 1;
+                        }
+                    } else {
+                        mandatory_total += 1;
+                        if is_matched {
+                            mandatory_matched += 1;
+                        }
                     }
                 }
-                Err(e) => return TweakStatus::Error(e),
+                Err(read_error) => return TweakStatus::Error(read_error),
             }
         }
 
-        if total == 0 {
-            TweakStatus::NotApplicable("Sem operações".into())
-        } else if matched == total {
+        let total_matched = mandatory_matched + optional_matched;
+        if total_matched == total {
             TweakStatus::Applied
-        } else if matched == 0 {
+        } else if total_matched == 0 {
             TweakStatus::NotApplied
+        } else if mandatory_total > 0
+            && mandatory_matched == mandatory_total
+            && optional_matched < optional_total
+        {
+            let blocked_optional_count = optional_total - optional_matched;
+            TweakStatus::Partial(format!(
+                "{total_matched}/{total} chaves ({blocked_optional_count} bloqueada(s), ex.: UCPD)"
+            ))
         } else {
-            TweakStatus::Partial(format!("{matched}/{total} chaves"))
+            TweakStatus::Partial(format!("{total_matched}/{total} chaves"))
         }
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
         let snapshot = Self::capture_snapshot(&self.ops)?;
-        let snapshot_json = serde_json::to_value(&snapshot)
-            .map_err(|e| format!("Falha ao serializar snapshot: {e}"))?;
-        let created_backup = backups.save_if_absent(self.meta.id, snapshot_json)?;
-
-        let rollback_data = if created_backup {
-            snapshot
-        } else {
-            backups
-                .load(self.meta.id)?
-                .and_then(|r| serde_json::from_value::<Vec<RegSnapshotEntry>>(r.data).ok())
-                .unwrap_or(snapshot)
-        };
+        let (created_backup, rollback_data) =
+            Self::save_or_merge_snapshot(self.meta.id, snapshot, backups)?;
 
         let mut warnings = Vec::new();
         let mut applied_count = 0usize;
@@ -326,14 +385,13 @@ impl Tweak for RegistryTweak {
                     warnings.push(format!("Opcional ignorado ({}): {e}", op.name));
                 }
                 Err(e) => {
-                    let rb = Self::restore_snapshot(&rollback_data);
-                    if created_backup && rb.is_ok() {
-                        let _ = backups.remove(self.meta.id);
-                    }
-                    return match rb {
-                        Ok(()) => Err(format!("{e} (reversão automática concluída)")),
-                        Err(re) => Err(format!("{e}; falha também no rollback: {re}")),
-                    };
+                    return Err(Self::rollback_snapshot_on_error(
+                        self.meta.id,
+                        created_backup,
+                        &rollback_data,
+                        backups,
+                        e,
+                    ));
                 }
             }
         }

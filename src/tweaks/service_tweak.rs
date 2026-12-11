@@ -277,8 +277,14 @@ impl Tweak for ServiceGroupTweak {
             });
         }
         let json = serde_json::to_value(&snap)
-            .map_err(|e| format!("Falha ao serializar snapshot de serviços: {e}"))?;
-        let created_backup = backups.save_if_absent(self.meta.id, json)?;
+            .map_err(|e| format!("Falha ao serializar snapshot de servicos: {e}"))?;
+        let (created_backup, _) =
+            backups.save_or_merge_array(self.meta.id, json, |entry| {
+                entry["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            })?;
 
         let mut failures = Vec::new();
         let mut applied = 0usize;

@@ -29,6 +29,7 @@ fn print_help() {
     println!("  01LowOS.exe --revert-removed     Reverte pelo backup ajustes removidos do catálogo");
     println!("  01LowOS.exe --self-test          Testa aplicar+reverter melhorias pendentes");
     println!("  01LowOS.exe --self-test-all      Inclui AppX e Optional Features no auto-teste");
+    println!("  01LowOS.exe --cooperative-game-mode  Executa o agente cooperativo de isolamento");
 }
 
 fn run_list() -> i32 {
@@ -196,6 +197,12 @@ fn main() {
                 });
                 println!("Relatório salvo em: {}", summary.report_path.display());
                 if summary.failed == 0 { 0 } else { 1 }
+            }
+            "--cooperative-game-mode" => {
+                unsafe {
+                    windows_sys::Win32::System::Console::FreeConsole();
+                }
+                crate::tweaks::cooperative_game_mode::run_cooperative_game_mode_worker()
             }
             other => {
                 eprintln!("Argumento desconhecido: {other}");

@@ -1,7 +1,21 @@
+use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 
 use crate::sys::cmd::run_powershell_checked;
+use crate::sys::elevation::to_wide_null;
 
 const RIOT_VANGUARD_BLOCKED: &[&str] = &[
     "valorant",
@@ -265,6 +279,394 @@ pub struct HealthItem {
     pub detail: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct RuntimePerformanceAlert {
+    pub severity_warning: bool,
+    pub title: &'static str,
+    pub message: String,
+}
+
+const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+const PNP_MANAGER_RESOURCEMAP_KEY: &str = r"HARDWARE\RESOURCEMAP\PnP Manager\PnpManager";
+const CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME: u32 = 0x0000_000F;
+const CR_SUCCESS: u32 = 0;
+
+/// Interpreta o formato binario REG_RESOURCE_LIST (CM_PARTIAL_RESOURCE_DESCRIPTOR, 20 bytes em x64)
+/// exatamente como Verificar_SAM_GPU.ps1, retornando o maior tamanho de BAR de memoria em bytes.
+pub fn parse_resource_list_max_memory_bytes(raw_bytes: &[u8]) -> u64 {
+    if raw_bytes.len() < 4 {
+        return 0;
+    }
+    let descriptor_list_count =
+        u32::from_le_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]) as usize;
+    let mut byte_offset = 4usize;
+    let mut maximum_memory_bytes = 0u64;
+
+    for _ in 0..descriptor_list_count {
+        if byte_offset + 16 > raw_bytes.len() {
+            break;
+        }
+        byte_offset += 12; // InterfaceType (4) + BusNumber (4) + Version (2) + Revision (2)
+        let partial_descriptor_count = u32::from_le_bytes([
+            raw_bytes[byte_offset],
+            raw_bytes[byte_offset + 1],
+            raw_bytes[byte_offset + 2],
+            raw_bytes[byte_offset + 3],
+        ]) as usize;
+        byte_offset += 4;
+
+        for _ in 0..partial_descriptor_count {
+            if byte_offset + 20 > raw_bytes.len() {
+                return maximum_memory_bytes;
+            }
+            let resource_type = raw_bytes[byte_offset];
+            let resource_flags =
+                u16::from_le_bytes([raw_bytes[byte_offset + 2], raw_bytes[byte_offset + 3]]);
+            let mut resource_length = u32::from_le_bytes([
+                raw_bytes[byte_offset + 12],
+                raw_bytes[byte_offset + 13],
+                raw_bytes[byte_offset + 14],
+                raw_bytes[byte_offset + 15],
+            ]) as u64;
+
+            if resource_type == 7 {
+                // CmResourceTypeMemoryLarge: CM_RESOURCE_MEMORY_LARGE_40 / 48 / 64
+                if (resource_flags & 0x0200) != 0 {
+                    resource_length <<= 8;
+                } else if (resource_flags & 0x0400) != 0 {
+                    resource_length <<= 16;
+                } else if (resource_flags & 0x0800) != 0 {
+                    resource_length <<= 32;
+                }
+            }
+            if resource_type == 3 || resource_type == 7 {
+                maximum_memory_bytes = maximum_memory_bytes.max(resource_length);
+            }
+            byte_offset += 20;
+        }
+    }
+    maximum_memory_bytes
+}
+
+fn read_raw_hklm_registry_bytes(subkey: &str, value_name: &str) -> Option<Vec<u8>> {
+    let subkey_wide = to_wide_null(subkey);
+    let value_wide = to_wide_null(value_name);
+    unsafe {
+        let mut key_handle: HKEY = null_mut();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_wide.as_ptr(),
+            0,
+            KEY_READ,
+            &mut key_handle,
+        ) != 0
+        {
+            return None;
+        }
+        let mut value_type: u32 = 0;
+        let mut required_bytes: u32 = 0;
+        let size_status = RegQueryValueExW(
+            key_handle,
+            value_wide.as_ptr(),
+            null(),
+            &mut value_type,
+            null_mut(),
+            &mut required_bytes,
+        );
+        if size_status != 0 || required_bytes == 0 {
+            RegCloseKey(key_handle);
+            return None;
+        }
+        let mut buffer = vec![0u8; required_bytes as usize];
+        let read_status = RegQueryValueExW(
+            key_handle,
+            value_wide.as_ptr(),
+            null(),
+            &mut value_type,
+            buffer.as_mut_ptr(),
+            &mut required_bytes,
+        );
+        RegCloseKey(key_handle);
+        if read_status != 0 {
+            return None;
+        }
+        buffer.truncate(required_bytes as usize);
+        Some(buffer)
+    }
+}
+
+fn query_device_pdo_name(device_instance_id: &str) -> Option<String> {
+    type FnCmLocateDevNodeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type FnCmGetDevNodeRegistryPropertyW = unsafe extern "system" fn(
+        u32,
+        u32,
+        *mut u32,
+        *mut c_void,
+        *mut u32,
+        u32,
+    ) -> u32;
+
+    let library_name = to_wide_null("cfgmgr32.dll");
+    unsafe {
+        let module_handle = LoadLibraryExW(
+            library_name.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module_handle.is_null() {
+            return None;
+        }
+        let locate_proc = GetProcAddress(module_handle, c"CM_Locate_DevNodeW".as_ptr().cast());
+        let prop_proc = GetProcAddress(
+            module_handle,
+            c"CM_Get_DevNode_Registry_PropertyW".as_ptr().cast(),
+        );
+        let (Some(locate_raw), Some(prop_raw)) = (locate_proc, prop_proc) else {
+            FreeLibrary(module_handle);
+            return None;
+        };
+        let locate_fn: FnCmLocateDevNodeW = std::mem::transmute(locate_raw);
+        let prop_fn: FnCmGetDevNodeRegistryPropertyW = std::mem::transmute(prop_raw);
+
+        let instance_wide = to_wide_null(device_instance_id);
+        let mut device_node: u32 = 0;
+        if locate_fn(&mut device_node, instance_wide.as_ptr(), 0) != CR_SUCCESS {
+            FreeLibrary(module_handle);
+            return None;
+        }
+        let mut property_type: u32 = 0;
+        let mut byte_length: u32 = 512;
+        let mut wide_buffer = vec![0u16; 256];
+        let status = prop_fn(
+            device_node,
+            CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME,
+            &mut property_type,
+            wide_buffer.as_mut_ptr() as *mut c_void,
+            &mut byte_length,
+            0,
+        );
+        FreeLibrary(module_handle);
+        if status != CR_SUCCESS || byte_length < 2 {
+            return None;
+        }
+        let char_count = (byte_length as usize / 2).min(wide_buffer.len());
+        let trimmed_len = wide_buffer[..char_count]
+            .iter()
+            .position(|&code_unit| code_unit == 0)
+            .unwrap_or(char_count);
+        Some(String::from_utf16_lossy(&wide_buffer[..trimmed_len]))
+    }
+}
+
+/// Le o maior tamanho real de BAR de memoria das GPUs PCI via RESOURCEMAP do PnP (sem o bug de 256 MB do WMI).
+pub fn probe_gpu_resizable_bar_max_bytes() -> Option<u64> {
+    use crate::sys::registry::{list_subkeys, read_value, RegHive, RegValue};
+
+    let mut maximum_gpu_bar_bytes: Option<u64> = None;
+    for vendor_key in list_subkeys(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Enum\PCI") {
+        let vendor_path = format!(r"SYSTEM\CurrentControlSet\Enum\PCI\{vendor_key}");
+        for instance_key in list_subkeys(RegHive::Hklm, &vendor_path) {
+            let device_path = format!(r"{vendor_path}\{instance_key}");
+            let class_guid = match read_value(RegHive::Hklm, &device_path, "ClassGUID") {
+                Ok(Some(RegValue::String(text))) => text.to_ascii_lowercase(),
+                _ => continue,
+            };
+            if class_guid != DISPLAY_CLASS_GUID {
+                continue;
+            }
+            let device_instance_id = format!(r"PCI\{vendor_key}\{instance_key}");
+            let Some(pdo_name) = query_device_pdo_name(&device_instance_id) else {
+                continue;
+            };
+            let raw_value_name = format!("{pdo_name}.Raw");
+            if let Some(raw_bytes) =
+                read_raw_hklm_registry_bytes(PNP_MANAGER_RESOURCEMAP_KEY, &raw_value_name)
+            {
+                let bar_bytes = parse_resource_list_max_memory_bytes(&raw_bytes);
+                if bar_bytes > 0 {
+                    maximum_gpu_bar_bytes = Some(
+                        maximum_gpu_bar_bytes.map_or(bar_bytes, |previous| previous.max(bar_bytes)),
+                    );
+                }
+            }
+        }
+    }
+    maximum_gpu_bar_bytes
+}
+
+/// Consulta a resolucao atual do timer do kernel via ntdll!NtQueryTimerResolution (unidades de 100 ns -> ms).
+pub fn query_timer_resolution_milliseconds() -> Option<(f64, f64, f64)> {
+    type FnNtQueryTimerResolution =
+        unsafe extern "system" fn(*mut u32, *mut u32, *mut u32) -> i32;
+
+    let library_name = to_wide_null("ntdll.dll");
+    unsafe {
+        let module_handle = LoadLibraryExW(
+            library_name.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module_handle.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(
+            module_handle,
+            c"NtQueryTimerResolution".as_ptr().cast(),
+        );
+        let Some(raw_proc) = proc else {
+            FreeLibrary(module_handle);
+            return None;
+        };
+        let query_fn: FnNtQueryTimerResolution = std::mem::transmute(raw_proc);
+        let mut minimum_resolution = 0u32;
+        let mut maximum_resolution = 0u32;
+        let mut current_resolution = 0u32;
+        let status = query_fn(
+            &mut minimum_resolution,
+            &mut maximum_resolution,
+            &mut current_resolution,
+        );
+        FreeLibrary(module_handle);
+        if status != 0 {
+            return None;
+        }
+        Some((
+            minimum_resolution as f64 / 10_000.0,
+            maximum_resolution as f64 / 10_000.0,
+            current_resolution as f64 / 10_000.0,
+        ))
+    }
+}
+
+fn collect_running_process_names_lowercase() -> Vec<String> {
+    let mut process_names = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return process_names;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&code_unit| code_unit == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                process_names
+                    .push(String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase());
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    process_names
+}
+
+/// Le o bit 31 de ECX na folha CPUID 0x1 (Hypervisor Present): indica em tempo real
+/// se o hipervisor / VBS esta realmente rodando na CPU, sem falso verde do registro.
+pub fn is_hypervisor_present_cpuid() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let leaf_one = std::arch::x86_64::__cpuid(1);
+        (leaf_one.ecx & (1 << 31)) != 0
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let leaf_one = std::arch::x86::__cpuid(1);
+        (leaf_one.ecx & (1 << 31)) != 0
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+pub fn detect_runtime_performance_alerts() -> Vec<RuntimePerformanceAlert> {
+    let running_processes = collect_running_process_names_lowercase();
+    let mut alerts = Vec::new();
+
+    if is_hypervisor_present_cpuid() {
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: true,
+            title: "Hipervisor / VBS ativo em execucao (CPUID)",
+            message: "O hipervisor do Windows ainda esta carregado na CPU. Aplique sys.vbs_hvci_off (inclui WindowsHello VBS) + sys.hypervisor_off (hypervisorlaunchtype + vsmlaunchtype off) e reinicie; se persistir, ha UEFI Lock na NVRAM (SecConfig.efi ou desativar SVM/VT-x na BIOS).".into(),
+        });
+    }
+
+    if running_processes
+        .iter()
+        .any(|name| name == "nvidia overlay.exe")
+    {
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: true,
+            title: "NVIDIA App Overlay ativo",
+            message: "Confira no NVIDIA App > Configuracoes > Recursos se 'Filtros de Jogo e Modo Foto' esta DESLIGADO (quando ativo, pode reduzir FPS e 1% low em 2%-15% mesmo sem filtros aplicados).".into(),
+        });
+    }
+
+    if running_processes
+        .iter()
+        .any(|name| name == "msiafterburner.exe")
+    {
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: true,
+            title: "MSI Afterburner em execucao",
+            message: "Desative o monitoramento do sensor 'GPU Power / Power %' no Afterburner: o polling periodico desse sensor causa picos de frametime (microstutter) em GPUs NVIDIA.".into(),
+        });
+    }
+
+    if running_processes
+        .iter()
+        .any(|name| name == "discord.exe")
+    {
+        alerts.push(RuntimePerformanceAlert {
+            severity_warning: false,
+            title: "Discord em execucao",
+            message: "Se notar quedas de 1% low, desligue 'Aceleracao de Hardware' e o Overlay dentro do Discord para evitar disputa com filas de GPU/MPO durante partidas.".into(),
+        });
+    }
+
+    if let Ok((active_guid, _)) = crate::tweaks::power::PowerPlanTweak::get_active_scheme_line() {
+        if !active_guid.eq_ignore_ascii_case("381b4222-f694-41f0-9685-ff5bb260df2e") {
+            alerts.push(RuntimePerformanceAlert {
+                severity_warning: true,
+                title: "Plano de energia fora do Equilibrado",
+                message: "O Power Mode Overlay ('Melhor desempenho') do Windows 11 e o core parking em CPUs X3D Dual-CCD atuam sobre o plano Equilibrado. Prefira 'power.balanced_io_max' + 'power.overlay_best_perf'.".into(),
+            });
+        }
+    }
+
+    alerts
+}
+
+/// Executa ReTrim sob demanda em todos os volumes SSD/NVMe fixos (importante quando a manutencao automatica esta desativada).
+pub fn run_ssd_retrim_now() -> Result<String, String> {
+    let script = r#"
+$vols = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -in @('NTFS','ReFS') })
+if (-not $vols.Count) { throw 'Nenhum volume NTFS/ReFS fixo encontrado.' }
+$done = @()
+$failed = @()
+foreach ($v in $vols) {
+    try {
+        Optimize-Volume -DriveLetter $v.DriveLetter -ReTrim -ErrorAction Stop | Out-Null
+        $done += "$($v.DriveLetter):"
+    } catch {
+        $failed += "$($v.DriveLetter): ($($_.Exception.Message))"
+    }
+}
+if (-not $done.Count -and $failed.Count) { throw ($failed -join '; ') }
+$msg = "ReTrim executado em: $($done -join ', ')"
+if ($failed.Count) { $msg += " | Ignorados/erros: $($failed -join '; ')" }
+Write-Output $msg
+"#;
+    let output = run_powershell_checked(script)?;
+    Ok(output.stdout.trim().to_string())
+}
+
 fn svc_not_disabled(name: &str) -> bool {
     let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
     !matches!(
@@ -320,6 +722,53 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
         ),
         Ok(Some(RegValue::DWord(1)))
     );
+    let resizable_bar_item = match probe_gpu_resizable_bar_max_bytes() {
+        Some(bytes) if bytes >= 1024 * 1024 * 1024 => {
+            let gigabytes = bytes / (1024 * 1024 * 1024);
+            HealthItem {
+                label: "Resizable BAR / SAM",
+                ok: true,
+                detail: format!("Ativo ({gigabytes} GB)"),
+            }
+        }
+        Some(bytes) => {
+            let megabytes = bytes / (1024 * 1024);
+            HealthItem {
+                label: "Resizable BAR / SAM",
+                ok: false,
+                detail: format!("Inativo ({megabytes} MB)"),
+            }
+        }
+        None => HealthItem {
+            label: "Resizable BAR / SAM",
+            ok: false,
+            detail: "Nao detectado".into(),
+        },
+    };
+    let timer_item = match query_timer_resolution_milliseconds() {
+        Some((_, _, current_ms)) => HealthItem {
+            label: "Timer Kernel",
+            ok: true,
+            detail: format!("{current_ms:.3} ms"),
+        },
+        None => HealthItem {
+            label: "Timer Kernel",
+            ok: false,
+            detail: "Indisponivel".into(),
+        },
+    };
+    let cooperative_mode_active =
+        crate::tweaks::cooperative_game_mode::is_cooperative_worker_running();
+
+    let hypervisor_running = is_hypervisor_present_cpuid();
+    let vbs_real_off = hvci_off && !hypervisor_running;
+    let vbs_detail = if vbs_real_off {
+        "Desligado (Real)".into()
+    } else if !hvci_off {
+        "HVCI + Hipervisor ATIVO".into()
+    } else {
+        "Hipervisor/VBS ATIVO (CPUID)".into()
+    };
 
     vec![
         HealthItem {
@@ -327,10 +776,21 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
             ok: hags,
             detail: if hags { "Ativo (2)".into() } else { "Inativo".into() },
         },
+        resizable_bar_item,
         HealthItem {
-            label: "VBS / HVCI",
-            ok: hvci_off,
-            detail: if hvci_off { "Desligado".into() } else { "Ativo".into() },
+            label: "VBS / Hipervisor",
+            ok: vbs_real_off,
+            detail: vbs_detail,
+        },
+        timer_item,
+        HealthItem {
+            label: "Modo Jogo Coop",
+            ok: cooperative_mode_active,
+            detail: if cooperative_mode_active {
+                "Ativo".into()
+            } else {
+                "Parado".into()
+            },
         },
         HealthItem {
             label: "Modo de Jogo",
@@ -345,7 +805,7 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
         HealthItem {
             label: "Power Throttling",
             ok: power_throttling_off,
-            detail: if power_throttling_off { "Desligado".into() } else { "Padrão Win".into() },
+            detail: if power_throttling_off { "Desligado".into() } else { "Padrao Win".into() },
         },
         HealthItem {
             label: "OneDrive (CldFlt)",
@@ -355,12 +815,12 @@ pub fn read_gaming_health() -> Vec<HealthItem> {
         HealthItem {
             label: "ExitLag / VPNs",
             ok: exitlag_ok,
-            detail: if exitlag_ok { "Pronto".into() } else { "Serviço bloqueado".into() },
+            detail: if exitlag_ok { "Pronto".into() } else { "Servico bloqueado".into() },
         },
         HealthItem {
             label: "Conta Microsoft",
             ok: ms_acc_ok,
-            detail: if ms_acc_ok { "Preservada".into() } else { "Serviço bloqueado".into() },
+            detail: if ms_acc_ok { "Preservada".into() } else { "Servico bloqueado".into() },
         },
     ]
 }
@@ -539,5 +999,35 @@ mod tests {
             remove_fso_flag("~ HIGHDPIAWARE DISABLEDXMAXIMIZEDWINDOWEDMODE").as_deref(),
             Some("~ HIGHDPIAWARE")
         );
+    }
+
+    #[test]
+    fn parse_resource_list_decodes_memory_large_40_bar() {
+        // Synthetic REG_RESOURCE_LIST with 1 list and 1 CmResourceTypeMemoryLarge (type=7, flags=0x200 => <<8)
+        // Raw length = 0x0400_0000 => shifted <<8 = 0x0004_0000_0000 = 16 GiB.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes()); // Count = 1
+        raw.extend_from_slice(&[0u8; 12]); // InterfaceType + BusNumber + Version + Revision
+        raw.extend_from_slice(&1u32.to_le_bytes()); // PartialCount = 1
+        let mut descriptor = [0u8; 20];
+        descriptor[0] = 7; // CmResourceTypeMemoryLarge
+        descriptor[2..4].copy_from_slice(&0x0200u16.to_le_bytes()); // LARGE_40
+        descriptor[12..16].copy_from_slice(&0x0400_0000u32.to_le_bytes());
+        raw.extend_from_slice(&descriptor);
+
+        assert_eq!(
+            parse_resource_list_max_memory_bytes(&raw),
+            16 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn live_read_only_probe_resizable_bar_and_timer_resolution() {
+        let timer = query_timer_resolution_milliseconds();
+        println!("TIMER_RESOLUTION_MS={timer:?}");
+        assert!(timer.is_some());
+
+        let bar = probe_gpu_resizable_bar_max_bytes();
+        println!("GPU_RESIZABLE_BAR_MAX_BYTES={bar:?}");
     }
 }

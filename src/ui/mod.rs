@@ -6,8 +6,10 @@ pub mod tweaks_view;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use eframe::egui::{self, Color32, RichText, Stroke};
@@ -130,13 +132,13 @@ pub struct LowOsApp {
     pub tools_busy: bool,
     pub confirm_clean_shaders: bool,
     pub confirm_clean_temp: bool,
+    pub tools_cfg_loaded_once: bool,
+    pub cached_gaming_health: Vec<crate::tools::HealthItem>,
+    pub cached_runtime_alerts: Vec<crate::tools::RuntimePerformanceAlert>,
+    pub cached_ram_info: Option<crate::sys::memory::RamSnapshot>,
+    pub last_tools_diagnostics_refresh: Option<Instant>,
 
-    /// Ponto de restauração do Windows: tentado uma única vez por sessão,
-    /// antes da primeira aplicação (ver `ensure_restore_point_once`).
-    pub restore_point_attempted: bool,
-    /// Confirmação extra pendente para melhorias que desligam proteções
-    /// (`SECURITY_SENSITIVE_IDS`): a aplicação individual ou em lote fica
-    /// guardada aqui até o usuário confirmar/cancelar na tela de Melhorias.
+    pub restore_point_gate: Arc<Mutex<bool>>,
     pub pending_sensitive_single: Option<Arc<dyn Tweak>>,
     pub pending_sensitive_batch: Option<Vec<Arc<dyn Tweak>>>,
     pub pending_sensitive_names: Vec<String>,
@@ -217,7 +219,12 @@ impl LowOsApp {
             tools_busy: false,
             confirm_clean_shaders: false,
             confirm_clean_temp: false,
-            restore_point_attempted: false,
+            tools_cfg_loaded_once: false,
+            cached_gaming_health: Vec::new(),
+            cached_runtime_alerts: Vec::new(),
+            cached_ram_info: None,
+            last_tools_diagnostics_refresh: None,
+            restore_point_gate: Arc::new(Mutex::new(false)),
             pending_sensitive_single: None,
             pending_sensitive_batch: None,
             pending_sensitive_names: Vec::new(),
@@ -228,13 +235,25 @@ impl LowOsApp {
         app.trigger_check_all(&cc.egui_ctx);
         app.trigger_refresh_backups(&cc.egui_ctx);
         app.trigger_check_apps(&cc.egui_ctx);
-        app.trigger_refresh_cfg(&cc.egui_ctx);
         app.trigger_scan_shaders(&cc.egui_ctx);
         app.trigger_scan_temp(&cc.egui_ctx);
         if elevated {
             app.trigger_startup_migrations(&cc.egui_ctx);
         }
         app
+    }
+
+    pub fn refresh_tools_diagnostics_if_stale(&mut self, force_refresh: bool) {
+        let should_refresh = force_refresh
+            || self
+                .last_tools_diagnostics_refresh
+                .is_none_or(|last_instant| last_instant.elapsed() >= Duration::from_secs(2));
+        if should_refresh {
+            self.cached_gaming_health = crate::tools::read_gaming_health();
+            self.cached_runtime_alerts = crate::tools::detect_runtime_performance_alerts();
+            self.cached_ram_info = crate::sys::memory::query_ram();
+            self.last_tools_diagnostics_refresh = Some(Instant::now());
+        }
     }
 
     pub fn push_session_log(&mut self, msg: String) {
@@ -252,55 +271,84 @@ impl LowOsApp {
             return;
         }
         self.checking_all = true;
-        let catalog = self.catalog.clone();
-        let backups = self.backups.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
+        let shared_catalog = Arc::new(self.catalog.clone());
+        let shared_backups = Arc::new(self.backups.clone());
+        let message_sender = self.tx.clone();
+        let repaint_context = ctx.clone();
 
         std::thread::spawn(move || {
-            for t in catalog {
-                let id = t.meta().id.to_string();
-                let status = t.check();
-                let has_backup = backups.exists(&id);
-                let _ = tx.send(AppMsg::TweakChecked {
-                    id,
-                    status,
-                    has_backup,
-                });
-                ctx.request_repaint();
+            let total_tweaks = shared_catalog.len();
+            let worker_count = total_tweaks.clamp(1, 6);
+            let next_index = Arc::new(AtomicUsize::new(0));
+            let mut worker_handles = Vec::with_capacity(worker_count);
+
+            for _ in 0..worker_count {
+                let worker_catalog = Arc::clone(&shared_catalog);
+                let worker_backups = Arc::clone(&shared_backups);
+                let worker_cursor = Arc::clone(&next_index);
+                let worker_sender = message_sender.clone();
+                let worker_context = repaint_context.clone();
+                worker_handles.push(std::thread::spawn(move || {
+                    loop {
+                        let current_index = worker_cursor.fetch_add(1, Ordering::Relaxed);
+                        if current_index >= worker_catalog.len() {
+                            break;
+                        }
+                        let tweak = &worker_catalog[current_index];
+                        let tweak_id = tweak.meta().id.to_string();
+                        let status = tweak.check();
+                        let has_backup = worker_backups.exists(&tweak_id);
+                        let _ = worker_sender.send(AppMsg::TweakChecked {
+                            id: tweak_id,
+                            status,
+                            has_backup,
+                        });
+                        worker_context.request_repaint();
+                    }
+                }));
             }
-            let _ = tx.send(AppMsg::CheckAllFinished);
-            ctx.request_repaint();
+
+            for handle in worker_handles {
+                let _ = handle.join();
+            }
+            let _ = message_sender.send(AppMsg::CheckAllFinished);
+            repaint_context.request_repaint();
         });
     }
 
-    /// Tenta criar o ponto de restauração do Windows uma única vez na
-    /// sessão, antes da primeira aplicação. Best-effort e em thread: a
-    /// falha NÃO bloqueia a aplicação (o backup interno de cada melhoria
-    /// continua sendo a rede principal); sucesso vai para o log da sessão
-    /// e falha aparece também como aviso no banner.
-    pub fn ensure_restore_point_once(&mut self) {
-        if self.restore_point_attempted {
+    /// Executa o ponto de restauracao de forma sincrona dentro do worker antes
+    /// da primeira alteracao real no sistema, evitando concorrencia com tweaks
+    /// que alteram VSS/System Restore.
+    fn run_restore_point_once_blocking(
+        restore_point_gate: &Arc<Mutex<bool>>,
+        message_sender: &Sender<AppMsg>,
+        repaint_context: &egui::Context,
+    ) {
+        let mut attempted_guard = match restore_point_gate.lock() {
+            Ok(locked_guard) => locked_guard,
+            Err(poisoned_error) => poisoned_error.into_inner(),
+        };
+        if *attempted_guard {
             return;
         }
-        self.restore_point_attempted = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            match crate::sys::restore_point::try_create_restore_point() {
-                Ok(msg) => {
-                    let _ = tx.send(AppMsg::SelfTestLog(format!("[Ponto de restauração] {msg}")));
-                }
-                Err(e) => {
-                    let _ = tx.send(AppMsg::Banner {
-                        ok: false,
-                        text: format!(
-                            "Aviso: ponto de restauração não criado: {e} \
-                             A aplicação segue com o backup interno de cada melhoria."
-                        ),
-                    });
-                }
+        *attempted_guard = true;
+        match crate::sys::restore_point::try_create_restore_point() {
+            Ok(restore_message) => {
+                let _ = message_sender.send(AppMsg::SelfTestLog(format!(
+                    "[Ponto de restauracao] {restore_message}"
+                )));
             }
-        });
+            Err(restore_error) => {
+                let _ = message_sender.send(AppMsg::Banner {
+                    ok: false,
+                    text: format!(
+                        "Aviso: ponto de restauracao nao criado: {restore_error} \
+                         A aplicacao segue com o backup interno de cada melhoria."
+                    ),
+                });
+            }
+        }
+        repaint_context.request_repaint();
     }
 
     /// Porta de entrada para aplicar UMA melhoria: se ela desliga proteções
@@ -354,17 +402,18 @@ impl LowOsApp {
     }
 
     pub fn trigger_apply_tweak(&mut self, tweak: Arc<dyn Tweak>, ctx: &egui::Context) {
-        self.ensure_restore_point_once();
         let id = tweak.meta().id.to_string();
         if self.busy_tweaks.contains(&id) {
             return;
         }
         self.busy_tweaks.insert(id.clone());
         let backups = self.backups.clone();
+        let restore_point_gate = self.restore_point_gate.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            Self::run_restore_point_once_blocking(&restore_point_gate, &tx, &ctx);
             let result = tweak.apply(&backups);
             let new_status = tweak.check();
             let has_backup = backups.exists(&id);
@@ -435,9 +484,6 @@ impl LowOsApp {
         is_apply: bool,
         ctx: &egui::Context,
     ) {
-        if is_apply {
-            self.ensure_restore_point_once();
-        }
         let mut queue = Vec::new();
         for t in tweaks {
             let id = t.meta().id.to_string();
@@ -449,10 +495,14 @@ impl LowOsApp {
             return;
         }
         let backups = self.backups.clone();
+        let restore_point_gate = self.restore_point_gate.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            if is_apply {
+                Self::run_restore_point_once_blocking(&restore_point_gate, &tx, &ctx);
+            }
             for tweak in queue {
                 let id = tweak.meta().id.to_string();
                 let result = if is_apply {

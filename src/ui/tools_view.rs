@@ -1,13 +1,17 @@
 use eframe::egui::{self, Color32, RichText, Stroke};
 
-use crate::sys::memory::query_ram;
-use crate::tools::read_gaming_health;
 use crate::ui::{badge, AppMsg, LowOsApp};
 
 pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    if !app.tools_cfg_loaded_once {
+        app.tools_cfg_loaded_once = true;
+        app.trigger_refresh_cfg(ctx);
+    }
+    app.refresh_tools_diagnostics_if_stale(false);
+
     ui.heading("Ferramentas Extras de Latência & Manutenção");
     ui.label(
-        RichText::new("Diagnóstico ao vivo e utilitários nativos sob demanda (ISLC nativo, CFG por jogo DX12, FSO por jogo, limpeza de Shaders e Temporários).")
+        RichText::new("Diagnostico ao vivo (cache 2s) e utilitarios nativos sob demanda: Resizable BAR real, Timer Resolution, ISLC nativo, CFG DX12, FSO por jogo, limpeza de Shaders/Temporarios e ReTrim SSD NVMe.")
             .small()
             .color(Color32::from_rgb(148, 163, 184)),
     );
@@ -16,17 +20,24 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::ScrollArea::vertical()
         .id_salt("tools_scroll")
         .show(ui, |ui| {
-            // 0. Live Gaming Health Diagnostics
+            // 0. Live Gaming Health Diagnostics (cached every 2s to avoid per-frame registry polling)
             egui::Frame::NONE
                 .fill(Color32::from_rgb(23, 30, 41))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 49, 66)))
                 .corner_radius(8.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Diagnóstico Rápido de Saúde Gamer (Tempo Real)").strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Diagnostico Rapido de Saude Gamer (Atualizado a cada 2s)").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Atualizar agora").clicked() {
+                                app.refresh_tools_diagnostics_if_stale(true);
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for item in read_gaming_health() {
+                        for item in &app.cached_gaming_health {
                             let (fg, bg) = if item.ok {
                                 (Color32::from_rgb(52, 211, 153), Color32::from_rgb(6, 78, 59))
                             } else {
@@ -35,6 +46,26 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             badge(ui, &format!("{}: {}", item.label, item.detail), fg, bg);
                         }
                     });
+                    if !app.cached_runtime_alerts.is_empty() {
+                        ui.add_space(6.0);
+                        for alert in &app.cached_runtime_alerts {
+                            let (accent, text_color) = if alert.severity_warning {
+                                (
+                                    Color32::from_rgb(251, 191, 36),
+                                    Color32::from_rgb(254, 243, 199),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(56, 189, 248),
+                                    Color32::from_rgb(224, 242, 254),
+                                )
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("[{}]", alert.title)).strong().small().color(accent));
+                                ui.label(RichText::new(&alert.message).small().color(text_color));
+                            });
+                        }
+                    }
                 });
 
             ui.add_space(8.0);
@@ -49,7 +80,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("1. Limpador de Standby List (ISLC Nativo em Rust)").strong());
-                            if let Some(ram) = query_ram() {
+                            if let Some(ram) = &app.cached_ram_info {
                                 ui.label(format!(
                                     "RAM Física: {} MB em uso ({}%)  |  {} MB disponível  |  Total: {} MB",
                                     ram.used_mb, ram.load_pct, ram.avail_mb, ram.total_mb
@@ -456,6 +487,57 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             });
                         }
                     }
+                });
+
+            ui.add_space(8.0);
+
+            // 6. On-Demand NVMe / SSD ReTrim
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(23, 30, 41))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 49, 66)))
+                .corner_radius(8.0)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("6. Otimizar / ReTrim SSDs NVMe (Sob Demanda)").strong());
+                            ui.label(
+                                RichText::new("Executa Optimize-Volume -ReTrim em todos os volumes NTFS/ReFS fixos. Essencial periodicamente quando a manutencao automatica em 2o plano (bloat.maintenance_background_off) esta desativada, evitando degradacao de escrita/latencia no SSD.")
+                                    .small()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    app.elevated && !app.tools_busy,
+                                    egui::Button::new("Executar ReTrim Agora")
+                                        .fill(Color32::from_rgb(14, 116, 144)),
+                                )
+                                .on_disabled_hover_text("Execute como Administrador para rodar ReTrim nos SSDs.")
+                                .clicked()
+                            {
+                                app.tools_busy = true;
+                                let message_sender = app.tx.clone();
+                                let repaint_context = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let retrim_result = crate::tools::run_ssd_retrim_now();
+                                    let (ok, text) = match retrim_result {
+                                        Ok(message) => (true, message),
+                                        Err(error) => (false, error),
+                                    };
+                                    let _ = message_sender.send(AppMsg::ToolBusyDone {
+                                        ok,
+                                        text,
+                                        refresh_cfg: false,
+                                        refresh_shaders: false,
+                                        refresh_temp: false,
+                                    });
+                                    repaint_context.request_repaint();
+                                });
+                            }
+                        });
+                    });
                 });
         });
 }

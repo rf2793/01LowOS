@@ -1,6 +1,6 @@
 # 01LowOS — Otimizador Modular para Windows 11 em Rust
 
-Aplicativo desktop nativo em Rust (`egui`/`eframe`), gratuito e open-source (GPL-3.0), para gerenciar, aplicar, verificar e reverter **individualmente** **111 otimizações** de latência, GPU, rede, energia, privacidade e serviços no Windows 11 (`24H2` / `25H2` / `26H1`), com snapshot e backup atômico por ajuste.
+Aplicativo desktop nativo em Rust (`egui`/`eframe`), gratuito e open-source (GPL-3.0), para gerenciar, aplicar, verificar e reverter **individualmente** **118 otimizacoes** de latencia, GPU, rede, energia, privacidade e servicos no Windows 11 (`24H2` / `25H2` / `26H1`), com snapshot, mesclagem de backup e rollback atomico por ajuste.
 
 - **Download do executável (Releases):** https://github.com/rf2793/01LowOS/releases
 - **Reportar problemas:** https://github.com/rf2793/01LowOS/issues
@@ -8,16 +8,18 @@ Aplicativo desktop nativo em Rust (`egui`/`eframe`), gratuito e open-source (GPL
 
 ## Destaques
 
-1. **Melhorias Individuais (111 ajustes granulares)**:
-   - Organizadas por categoria (`GPU & Latência`, `Sistema & Kernel`, `Energia`, `Rede`, `Usuário (HKCU)`, `Privacidade & Bloat`, `Serviços Windows`, `Terceiros`, `Tarefas Agendadas`, `ETW Autologgers`), incluindo Plano de Energia 01LowOS (CPU Rocket + CPPC autônomo + Efficiency Class 1 híbrida + NVMe Primário/Secundário + AHCI/Wi-Fi) + Modo de Energia Win11 `Best Performance`, política P-core híbrida Intel, suspensão D3 de Áudio HD off, AMD DeepSleep/ASPM off, `MMAgent` PreLaunch off, bloqueio OEM WPBT (`DisableWpbtExecution=1`), garantia de TRIM ativo, bloqueio de BitLocker automático (`PreventDeviceEncryption=1`), Armazenamento Reservado do Windows (`sys.reserved_storage_off`, opt-in ~7–12 GB), Hipervisor BCD (`sys.hypervisor_off`, opt-in), throttle de CPU do Defender (20%), NetBIOS off, `MaxNegativeCacheTtl=0`, LSO v2 / USO (`net.nic_lso_uso_off`, opt-in troubleshooting), propriedades Wi-Fi MediaTek/Intel sem `*`, `GameInputSvc` (opt-in DPC), Microsoft Store `AutoDownload=2`, privacidade Win11 (`user.nearby_speech_siuf_off`), políticas GPO de logon/tela de bloqueio/AppPrivacy (`bloat.lockscreen_logon_clean`), AppCompat/CEIP, Chrome/Brave/Edge/Firefox, Office/Microsoft 365, Bloco de Notas/CLI, 24 sessões ETW Autologger e Adobe/Intel DSA em Terceiros.
-   - Cada melhoria grava snapshot do estado original em `C:\ProgramData\01LowOS\Backups\tweaks\<id>.json` (ou `%LOCALAPPDATA%\01LowOS\Backups\tweaks\` sem elevação) antes de alterar o sistema.
-   - Barra de progresso ao vivo, **Preset Jogos Seguro (1-clique)**, **Selecionar todas**, presets salváveis, tooltips explicativos, botão **Detalhes** e reversão unitária/total (**Reverter** / **Padrão Win**).
+1. **Melhorias Individuais (118 ajustes granulares)**:
+   - Organizadas por categoria (`GPU & Latencia`, `Sistema & Kernel`, `Energia`, `Rede`, `Usuario (HKCU)`, `Privacidade & Bloat`, `Servicos Windows`, `Terceiros`, `Tarefas Agendadas`, `ETW Autologgers`), incluindo **Plano Equilibrado Win11 com I/O Maximo** (`power.balanced_io_max` + `power.overlay_best_perf`, sem conflito com Power Mode Overlay nem com Ryzen X3D Dual-CCD), **GPU NVIDIA NVAPI DRS** (`gpu.nvidia_power_shader_cache` no Preset Seguro + `gpu.nvidia_profile_latency` e `gpu.nvidia_texture_filter_perf` opcionais), **perfil MMCSS real** (`SystemResponsiveness=10`, `Scheduling Category=High`, `Priority=6`, `NetworkThrottlingIndex=0xFFFFFFFF`), **bloqueio WinRT** do `GameBarPresenceWriter` (`ActivationType=0`), **Modo Jogo Cooperativo opt-in** (`sys.cooperative_game_mode`, Soft CPU Sets + EcoQoS + BelowNormal apenas em processos web de fundo sem tocar em jogos/anti-cheats/audio/Discord), **RSS dinamico nos ultimos nucleos** (`net.rss_cpu2`), `RawMouseThrottleDuration=20` para mouses 1000 Hz+ (`user.raw_mouse_throttle_bg`), aceleracao GPU do Steam CEF opt-in (`user.steam_cef_hwaccel_off`), `SysMain` SSD-only (`svc.sysmain_off`) e `Ndu`/`DusmSvc`/`StorSvc` preservando `Themes`.
+   - Checagem inicial paralela (pool de 6 workers), protecao automatica para CPUs AMD Ryzen X3D Dual-CCD (`amd3dvcacheSvc` e core parking preservados), verificacao honesta de chaves bloqueadas pelo `UCPD.sys`, deteccao de interfaces TCP/IP modernas no Win11 24H2 e audio HDMI/DP ocioso para GPUs AMD/NVIDIA/Intel.
+   - Cada melhoria grava snapshot do estado original em `C:\ProgramData\01LowOS\Backups\tweaks\<id>.json` (ou `%LOCALAPPDATA%\01LowOS\Backups\tweaks\` sem elevacao) com mesclagem em reaplicacoes e reversao automatica em falha parcial.
+   - Barra de progresso ao vivo, **Preset Jogos Seguro (1-clique)**, **Selecionar todas**, presets salvaveis, confirmacao extra para itens de seguranca, ponto de restauracao serializado antes do lote, tooltips explicativos, botao **Detalhes** e reversao unitaria/total (**Reverter** / **Padrao Win**).
 2. **Gerenciador de Aplicativos**:
    - Catálogo embutido (`assets\Aplicativos_01LowOS.json`), detecção automática e verificação por assinatura Authenticode ou SHA-256 antes da instalação silenciosa.
 3. **Orquestrador de Build de ISO**:
    - Inspeciona pré-requisitos locais e acompanha fases de build de ISO customizada apenas sob ação explícita.
 4. **Ferramentas Extras & Backups**:
-   - Diagnóstico rápido de saúde gamer (HAGS, VBS, Modo de Jogo, OneDrive, ExitLag, Conta MS), limpador nativo de **Standby List** (estilo ISLC), gerenciador de **CFG por jogo DX12** (com trava anti-Vanguard `VAN9002`) e **FSO por jogo** (`DISABLEDXMAXIMIZEDWINDOWEDMODE` em `HKCU\AppCompatFlags\Layers`), limpador de **Cache de Shaders** e **Temporários / Cache Windows Update**, log persistente (`01LowOS.log`), reversão unitária/total, **Exportar Relatório (.txt)** e auto-teste (`--self-test` / `Executar_AutoTeste_Admin.cmd`).
+   - Diagnostico de saude gamer com cache de 2s: **Resizable BAR / SAM real** lido diretamente do `RESOURCEMAP` do PnP (sem o bug de 256 MB do WMI), **Timer Resolution do kernel** (`NtQueryTimerResolution`), estado do **Modo Jogo Cooperativo**, HAGS, VBS/HVCI, Modo de Jogo, TRIM SSD, OneDrive, ExitLag, Conta MS e alertas ao vivo para **NVIDIA App Overlay** (Filtros de Jogo), **MSI Afterburner** (sensor GPU Power), **Discord** e conflito de plano de energia.
+   - Limpador nativo de **Standby List** (estilo ISLC), gerenciador de **CFG por jogo DX12** (com trava anti-Vanguard `VAN9002`), **FSO por jogo** (`DISABLEDXMAXIMIZEDWINDOWEDMODE` em `HKCU\AppCompatFlags\Layers`), limpador de **Cache de Shaders** e **Temporarios / Cache Windows Update**, **ReTrim NVMe/SSD sob demanda** (`Optimize-Volume -ReTrim`), log persistente (`01LowOS.log`), reversao unitaria/total, **Exportar Relatorio (.txt)** e auto-teste (`--self-test` / `Executar_AutoTeste_Admin.cmd`).
 
 ## Uso via Linha de Comando (CLI)
 
@@ -30,7 +32,8 @@ Aplicativo desktop nativo em Rust (`egui`/`eframe`), gratuito e open-source (GPL
 01LowOS.exe --reset-default <id> # Restaura para o padrão do Windows sem backup
 01LowOS.exe --revert-removed     # Reverte pelo backup ajustes removidos do catálogo
 01LowOS.exe --self-test          # Testa aplicar+reverter melhorias pendentes
-01LowOS.exe --self-test-all      # Inclui AppX e Optional Features no auto-teste
+01LowOS.exe --self-test-all           # Inclui AppX e Optional Features no auto-teste
+01LowOS.exe --cooperative-game-mode   # Executa o agente cooperativo de isolamento (Soft CPU Sets + EcoQoS)
 ```
 
 ## Como Recompilar do Fonte

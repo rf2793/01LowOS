@@ -1,5 +1,6 @@
 use std::ptr::null_mut;
 
+use crate::sys::registry::{read_value, RegHive, RegValue};
 use windows_sys::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetSystemInfo, RelationProcessorCore, SYSTEM_INFO,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
@@ -102,6 +103,43 @@ pub fn is_heterogeneous_cpu() -> bool {
     matches!((min_class, max_class), (Some(lo), Some(hi)) if lo != hi)
 }
 
+/// Pure classifier for Dual-CCD AMD Ryzen X3D processors (e.g. 7900X3D, 7950X3D, 9900X3D, 9950X3D).
+/// Single-CCD X3D models (5600X3D, 5700X3D, 5800X3D, 7600X3D, 7800X3D, 9800X3D) have <= 8 physical cores,
+/// whereas Dual-CCD X3D models have > 8 physical cores and rely on amd3dvcacheSvc + Windows Balanced core parking.
+pub fn is_dual_ccd_amd_x3d_from_info(
+    vendor_identifier: &str,
+    processor_brand: &str,
+    physical_core_count: usize,
+) -> bool {
+    let is_amd = vendor_identifier
+        .to_ascii_uppercase()
+        .contains("AUTHENTICAMD")
+        || processor_brand.to_ascii_uppercase().contains("AMD RYZEN");
+    let is_x3d = processor_brand.to_ascii_uppercase().contains("X3D");
+    is_amd && is_x3d && physical_core_count > 8
+}
+
+/// Reads CPU0 registry metadata + Win32 core count in <0.2ms without spawning PowerShell.
+pub fn read_cpu_vendor_and_brand() -> (String, String) {
+    let central_processor_zero = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+    let vendor_identifier = match read_value(RegHive::Hklm, central_processor_zero, "VendorIdentifier") {
+        Ok(Some(RegValue::String(text))) => text,
+        _ => String::new(),
+    };
+    let processor_brand =
+        match read_value(RegHive::Hklm, central_processor_zero, "ProcessorNameString") {
+            Ok(Some(RegValue::String(text))) => text.trim().to_string(),
+            _ => String::new(),
+        };
+    (vendor_identifier, processor_brand)
+}
+
+pub fn is_dual_ccd_amd_x3d() -> bool {
+    let topology = detect_cpu_topology();
+    let (vendor_identifier, processor_brand) = read_cpu_vendor_and_brand();
+    is_dual_ccd_amd_x3d_from_info(&vendor_identifier, &processor_brand, topology.physical_cores)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +182,34 @@ mod tests {
 
         let single = CpuTopology::from_counts(1, 1);
         assert!(!single.smt_enabled);
+    }
+
+    #[test]
+    fn dual_ccd_amd_x3d_classifier_distinguishes_9800x3d_from_9950x3d() {
+        assert!(!is_dual_ccd_amd_x3d_from_info(
+            "AuthenticAMD",
+            "AMD Ryzen 7 9800X3D 8-Core Processor",
+            8
+        ));
+        assert!(!is_dual_ccd_amd_x3d_from_info(
+            "AuthenticAMD",
+            "AMD Ryzen 9 9950X 16-Core Processor",
+            16
+        ));
+        assert!(is_dual_ccd_amd_x3d_from_info(
+            "AuthenticAMD",
+            "AMD Ryzen 9 7950X3D 16-Core Processor",
+            16
+        ));
+        assert!(is_dual_ccd_amd_x3d_from_info(
+            "AuthenticAMD",
+            "AMD Ryzen 9 9900X3D 12-Core Processor",
+            12
+        ));
+        assert!(!is_dual_ccd_amd_x3d_from_info(
+            "GenuineIntel",
+            "Intel(R) Core(TM) i9-14900K",
+            24
+        ));
     }
 }

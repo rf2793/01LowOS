@@ -8,7 +8,7 @@ use crate::sys::registry::{
     delete_value, delete_value_backup_restore, key_exists, list_subkeys, list_value_names,
     read_value, write_value, write_value_backup_restore, RegHive, RegValue,
 };
-use crate::tweaks::registry_tweak::RegSnapshotEntry;
+use crate::tweaks::registry_tweak::{RegSnapshotEntry, RegistryTweak};
 use crate::tweaks::{Category, RiskLevel, Tweak, TweakMeta, TweakStatus};
 
 const PCI_CLASSES: &[&str] = &[
@@ -111,15 +111,18 @@ impl Tweak for LegacyHardwareIrqTweak {
                 use_backup_restore: false,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
         for (subkey, name) in &targets {
             if let Err(e) = delete_value(RegHive::Hklm, subkey, name) {
-                if created {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!(
@@ -729,7 +732,9 @@ if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Compress }} else {{ '[]' }}
             return Ok(format!("Nenhum dos {} pacotes AppX alvo está instalado.", SYSTEM_APPX_LIST.len()));
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry["full"].as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -881,7 +886,9 @@ if ($rules.Count) {{ ConvertTo-Json -InputObject @($rules) -Compress }} else {{ 
             return Ok("Nenhuma regra de firewall órfã ativa.".into());
         }
         let json = serde_json::to_value(&names).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry.as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&names)
             .map_err(|e| e.to_string())?
@@ -939,15 +946,17 @@ impl PnpUnusedDevicesTweak {
         Self {
             meta: TweakMeta {
                 id: "bloat.pnp_unused",
-                name: "Desativar dispositivos PnP sem uso (SATA vazio e Áudio HDMI AMD)",
+                name: "Desativar dispositivos PnP sem uso (SATA vazio e Audio HDMI/DP de GPU)",
                 category: Category::PrivacyBloat,
                 risk: RiskLevel::Medium,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Desativa controladoras SATA sem nenhum disco conectado e áudio HDMI/DP AMD, reduzindo dispositivos ociosos no barramento. O NdisVirtualBus é preservado para manter ExitLag, NoPing e VPNs funcionando. Atenção: se usar som via cabo HDMI/DP de GPU AMD no monitor, o áudio por HDMI/DP para.",
+                description: "Desativa controladoras SATA sem nenhum disco conectado e audio HDMI/DP ocioso de GPUs AMD/NVIDIA/Intel (inclusive NVIDIA Virtual Audio WDM), reduzindo dispositivos e interrupcoes ociosas. Preserva NdisVirtualBus (ExitLag/VPN) e placas de som USB/Realtek. Atencao: se usar som pelos alto-falantes do monitor/TV via cabo HDMI/DP, o audio do monitor fica desligado ate reverter.",
                 details: vec![
                     "Controladoras SATA sem filhos conectados".into(),
                     "AMD High Definition Audio Device (HDMI/DP)".into(),
+                    "NVIDIA High Definition Audio / NVIDIA Virtual Audio Device (HDMI/DP/WDM)".into(),
+                    "Intel(R) Display Audio (HDMI/DP)".into(),
                 ],
             },
         }
@@ -958,7 +967,13 @@ impl PnpUnusedDevicesTweak {
 $disp = @()
 $disp += @(Get-PnpDevice -PresentOnly -Class SCSIAdapter,HDC -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'SATA' -and $_.Status -eq 'OK' } |
     Where-Object { -not @((Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_Children -ErrorAction SilentlyContinue).Data | Where-Object { $_ }).Count })
-$disp += @(Get-PnpDevice -PresentOnly -Class MEDIA -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -eq 'AMD High Definition Audio Device' -and $_.Status -eq 'OK' })
+$gpuAudioNames = @(
+    'AMD High Definition Audio Device',
+    'NVIDIA High Definition Audio',
+    'NVIDIA Virtual Audio Device (Wave Extensible) (WDM)',
+    'Intel(R) Display Audio'
+)
+$disp += @(Get-PnpDevice -PresentOnly -Class MEDIA -ErrorAction SilentlyContinue | Where-Object { $gpuAudioNames -contains $_.FriendlyName -and $_.Status -eq 'OK' })
 $rows = foreach ($d in $disp) { [pscustomobject]@{ name = $d.FriendlyName; instance_id = $d.InstanceId } }
 if ($rows) { ConvertTo-Json -InputObject @($rows) -Compress } else { '[]' }
 "#;
@@ -986,7 +1001,12 @@ impl Tweak for PnpUnusedDevicesTweak {
             return Ok("Nenhum dispositivo PnP ocioso ativo encontrado.".into());
         }
         let json = serde_json::to_value(&targets).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry["instance_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&targets)
             .map_err(|e| e.to_string())?
@@ -1120,8 +1140,8 @@ impl Tweak for AmdShaderCacheTweak {
                 use_backup_restore: false,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
         for u in &umds {
             if let Err(e) = write_value(
@@ -1130,10 +1150,13 @@ impl Tweak for AmdShaderCacheTweak {
                 "ShaderCache",
                 &RegValue::Binary(vec![0x32, 0x00]),
             ) {
-                if created {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!("ShaderCache AMD definido em Always On ({} GPU(s)).", umds.len()))
@@ -1308,6 +1331,15 @@ impl ThirdPartyBloatTweak {
             },
         }
     }
+    fn service_names_powershell_list() -> &'static str {
+        if crate::sys::cpu::is_dual_ccd_amd_x3d() {
+            // Preserve amd3dvcacheSvc on Dual-CCD Ryzen X3D (7900X3D/7950X3D/9900X3D/9950X3D)
+            // because core parking of the non-V-Cache CCD depends on it.
+            "@('AMD Crash Defender Service','Razer Game Manager Service 3','Razer Update Service','MSI_Case_Service','MSI_Center_Service','AsusUpdateCheck','AdobeARMservice','AGSService','DSAService','DSAUpdateService')"
+        } else {
+            "@('AMD Crash Defender Service','Razer Game Manager Service 3','Razer Update Service','MSI_Case_Service','MSI_Center_Service','amd3dvcacheSvc','AsusUpdateCheck','AdobeARMservice','AGSService','DSAService','DSAUpdateService')"
+        }
+    }
 }
 
 impl Tweak for ThirdPartyBloatTweak {
@@ -1316,11 +1348,13 @@ impl Tweak for ThirdPartyBloatTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let script = r#"
-$names = @('AMD Crash Defender Service','Razer Game Manager Service 3','Razer Update Service','MSI_Case_Service','MSI_Center_Service','amd3dvcacheSvc','AsusUpdateCheck','AdobeARMservice','AGSService','DSAService','DSAUpdateService')
-$svcAll = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.Name -or $_.Name -like 'GoogleUpdaterService*' -or $_.Name -like 'GoogleUpdaterInternalService*' })
-$svcPending = @($svcAll | Where-Object { $_.StartMode -ne 'Disabled' }).Count
-$tasksAll = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+        let names_literal = Self::service_names_powershell_list();
+        let script = format!(
+            r#"
+$names = {names_literal}
+$svcAll = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object {{ $names -contains $_.Name -or $_.Name -like 'GoogleUpdaterService*' -or $_.Name -like 'GoogleUpdaterInternalService*' }})
+$svcPending = @($svcAll | Where-Object {{ $_.StartMode -ne 'Disabled' }}).Count
+$tasksAll = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {{
     $_.TaskName -in @('AMDRyzenMasterSDKTask','AMD Install Manager - Check For Updates','AMDInstallLauncher','StartDVR','StartCN') -or
     $_.TaskName -like 'GoogleUpdaterTaskSystem*' -or
     $_.TaskName -like 'GoogleUpdaterTaskUser*' -or
@@ -1329,32 +1363,33 @@ $tasksAll = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
     $_.TaskName -like 'PlatformExperiencesHelper_*' -or
     $_.TaskName -like 'Adobe Acrobat Update Task*' -or
     $_.TaskName -like 'AdobeGCInvoker*'
-})
-$tasksPending = @($tasksAll | Where-Object { $_.State -ne 'Disabled' }).Count
+}})
+$tasksPending = @($tasksAll | Where-Object {{ $_.State -ne 'Disabled' }}).Count
 $drvPending = 0
 $drvTotal = 0
-foreach ($n in 'AMDRyzenMasterDriverV29','AMDRyzenMasterDriverV32') {
+foreach ($n in 'AMDRyzenMasterDriverV29','AMDRyzenMasterDriverV32') {{
     $st = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$n" -Name Start -ErrorAction SilentlyContinue).Start
-    if ($null -ne $st) {
+    if ($null -ne $st) {{
         $drvTotal++
-        if ($st -lt 4) { $drvPending++ }
-    }
-}
+        if ($st -lt 4) {{ $drvPending++ }}
+    }}
+}}
 $amdKey = 'HKLM:\SOFTWARE\AMD\AMDInstallManager\AutoUpdate'
 $amdVal = (Get-ItemProperty -LiteralPath $amdKey -Name DisableAutoUpdates -ErrorAction SilentlyContinue).DisableAutoUpdates
-$amdTotal = if ($null -ne $amdVal) { 1 } else { 0 }
-$amdPending = if ($null -ne $amdVal -and $amdVal -ne 1) { 1 } else { 0 }
+$amdTotal = if ($null -ne $amdVal) {{ 1 }} else {{ 0 }}
+$amdPending = if ($null -ne $amdVal -and $amdVal -ne 1) {{ 1 }} else {{ 0 }}
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $apKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $runReg = Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue
 $apAtual = Get-ItemProperty -LiteralPath $apKey -ErrorAction SilentlyContinue
-$runItems = @(if ($runReg) { $runReg.GetValueNames() | Where-Object { $_ -in @('RazerAppEngine','AMDNoiseSuppression') -or $_ -like 'GoogleUpdaterTaskUser*' } } else { @() })
-$runPending = @($runItems | Where-Object { -not ($apAtual -and $null -ne $apAtual.$_ -and ([int]@($apAtual.$_)[0] -band 1)) }).Count
+$runItems = @(if ($runReg) {{ $runReg.GetValueNames() | Where-Object {{ $_ -in @('RazerAppEngine','AMDNoiseSuppression') -or $_ -like 'GoogleUpdaterTaskUser*' }} }} else {{ @() }})
+$runPending = @($runItems | Where-Object {{ -not ($apAtual -and $null -ne $apAtual.$_ -and ([int]@($apAtual.$_)[0] -band 1)) }}).Count
 $total = $svcAll.Count + $tasksAll.Count + $runItems.Count + $drvTotal + $amdTotal
-$pend = $svcPending + $tasksPending + $drvPending + $amdPending + $runPending
+$pend = $svcPending + $tasksPending + $runPending + $drvPending + $amdPending
 Write-Output "$pend/$total"
-"#;
-        match run_powershell_checked(script) {
+"#
+        );
+        match run_powershell_checked(&script) {
             Ok(out) => {
                 if let Some((p, t)) = out.stdout.trim().split_once('/') {
                     let pend: usize = p.parse().unwrap_or(0);
@@ -1363,8 +1398,10 @@ Write-Output "$pend/$total"
                         TweakStatus::NotApplicable("Nenhum item de terceiros instalado".into())
                     } else if pend == 0 {
                         TweakStatus::Applied
-                    } else {
+                    } else if pend == total {
                         TweakStatus::NotApplied
+                    } else {
+                        TweakStatus::Partial(format!("{}/{total} itens", total.saturating_sub(pend)))
                     }
                 } else {
                     TweakStatus::Error(out.stdout)
@@ -1375,8 +1412,10 @@ Write-Output "$pend/$total"
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        let query_script = r#"
-$names = @('AMD Crash Defender Service','Razer Game Manager Service 3','Razer Update Service','MSI_Case_Service','MSI_Center_Service','amd3dvcacheSvc','AsusUpdateCheck','AdobeARMservice','AGSService','DSAService','DSAUpdateService')
+        let names_literal = Self::service_names_powershell_list();
+        let query_script = format!(
+            "$names = {names_literal}\n{}",
+            r#"
 $found = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.Name -or $_.Name -like 'GoogleUpdaterService*' -or $_.Name -like 'GoogleUpdaterInternalService*' } | Where-Object { $_.StartMode -ne 'Disabled' })
 $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
     ($_.TaskName -in @('AMDRyzenMasterSDKTask','AMD Install Manager - Check For Updates','AMDInstallLauncher','StartDVR','StartCN') -or
@@ -1409,8 +1448,9 @@ $snap = [ordered]@{
     drivers = @($drivers)
 }
 $snap | ConvertTo-Json -Depth 4 -Compress
-"#;
-        let out = run_powershell_checked(query_script)?;
+"#,
+        );
+        let out = run_powershell_checked(&query_script)?;
         let val: serde_json::Value =
             serde_json::from_str(out.stdout.trim()).map_err(|e| e.to_string())?;
         let count = val["servicos"].as_array().map(|a| a.len()).unwrap_or(0)
@@ -1860,20 +1900,23 @@ impl Tweak for UsbDevicePowerMgmtTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, sk) in targets.iter().enumerate() {
+        for sk in &targets {
             if let Err(e) = write_value_backup_restore(
                 RegHive::Hklm,
                 sk,
                 "EnhancedPowerManagementEnabled",
                 &RegValue::DWord(0),
             ) {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!("{} dispositivo(s) USB ajustado(s).", targets.len()))
@@ -2007,17 +2050,20 @@ impl Tweak for GpuNicMsiModeTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, sk) in targets.iter().enumerate() {
+        for sk in &targets {
             if let Err(e) =
                 write_value_backup_restore(RegHive::Hklm, sk, "MSISupported", &RegValue::DWord(1))
             {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!("MSI Mode garantido em {} dispositivo(s) GPU/Rede.", targets.len()))
@@ -2282,20 +2328,23 @@ impl Tweak for NvidiaDynamicPstateTweak {
                 use_backup_restore: false,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, k) in keys.iter().enumerate() {
+        for k in &keys {
             if let Err(e) = write_value(
                 RegHive::Hklm,
                 k,
                 "DisableDynamicPstate",
                 &RegValue::DWord(1),
             ) {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!(
@@ -2362,15 +2411,49 @@ impl TcpNagleTweak {
     }
 
     fn has_valid_ip(subkey: &str) -> bool {
-        for name in ["DhcpIPAddress", "IPAddress"] {
-            match read_value(RegHive::Hklm, subkey, name) {
-                Ok(Some(RegValue::String(s))) if !s.is_empty() && s != "0.0.0.0" => return true,
-                Ok(Some(RegValue::MultiString(v)))
-                    if v.iter().any(|s| !s.is_empty() && s != "0.0.0.0") =>
+        for value_name in [
+            "DhcpIPAddress",
+            "IPAddress",
+            "DhcpServer",
+            "NameServer",
+            "DhcpNameServer",
+            "DhcpDefaultGateway",
+            "DefaultGateway",
+        ] {
+            match read_value(RegHive::Hklm, subkey, value_name) {
+                Ok(Some(RegValue::String(address)))
+                    if !address.trim().is_empty()
+                        && address.trim() != "0.0.0.0"
+                        && address.trim() != "255.255.255.255" =>
                 {
-                    return true
+                    return true;
+                }
+                Ok(Some(RegValue::MultiString(addresses)))
+                    if addresses.iter().any(|address| {
+                        !address.trim().is_empty()
+                            && address.trim() != "0.0.0.0"
+                            && address.trim() != "255.255.255.255"
+                    }) =>
+                {
+                    return true;
                 }
                 _ => {}
+            }
+        }
+        // Windows 11 24H2/25H2 DHCP client often omits DhcpIPAddress in the registry and stores
+        // lease metadata in LeaseObtainedTime + DhcpInterfaceOptions on connected interfaces.
+        if let Ok(Some(RegValue::DWord(lease_timestamp))) =
+            read_value(RegHive::Hklm, subkey, "LeaseObtainedTime")
+        {
+            if lease_timestamp > 0 {
+                return true;
+            }
+        }
+        if let Ok(Some(RegValue::Binary(options_bytes))) =
+            read_value(RegHive::Hklm, subkey, "DhcpInterfaceOptions")
+        {
+            if !options_bytes.is_empty() {
+                return true;
             }
         }
         false
@@ -2435,10 +2518,9 @@ impl Tweak for TcpNagleTweak {
                 });
             }
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        let mut modified = 0usize;
         for sk in &ifaces {
             for (val_name, target_dw) in [
                 ("TcpAckFrequency", 1),
@@ -2448,12 +2530,14 @@ impl Tweak for TcpNagleTweak {
                 if let Err(e) =
                     write_value(RegHive::Hklm, sk, val_name, &RegValue::DWord(target_dw))
                 {
-                    if created && modified == 0 {
-                        let _ = backups.remove(self.meta.id);
-                    }
-                    return Err(e);
+                    return Err(RegistryTweak::rollback_snapshot_on_error(
+                        self.meta.id,
+                        created,
+                        &rollback_data,
+                        backups,
+                        e,
+                    ));
                 }
-                modified += 1;
             }
         }
         Ok(format!(
@@ -2627,7 +2711,9 @@ if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Compress }} else {{ '[]' }}
             return Ok(format!("Nenhum dos {} apps bloatware de consumo está instalado.", CONSUMER_APPX_LIST.len()));
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry["full"].as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -2698,40 +2784,121 @@ pub struct UsbHubPowerMgmtTweak {
     meta: TweakMeta,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WmiPowerEnableEntry {
+    instance_name: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct UsbHubPowerBackup {
+    #[serde(default)]
+    registry_entries: Vec<RegSnapshotEntry>,
+    #[serde(default)]
+    wmi_entries: Vec<WmiPowerEnableEntry>,
+}
+
+fn parse_usb_hub_power_backup(value: serde_json::Value) -> Result<UsbHubPowerBackup, String> {
+    if value.is_array() {
+        let registry_entries: Vec<RegSnapshotEntry> =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        return Ok(UsbHubPowerBackup {
+            registry_entries,
+            wmi_entries: Vec::new(),
+        });
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+fn query_usb_wmi_power_entries() -> Result<Vec<WmiPowerEnableEntry>, String> {
+    let script = r#"
+$items = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop | Where-Object { $_.InstanceName -like 'USB\*' })
+$rows = foreach ($item in $items) {
+    if (-not [string]::IsNullOrWhiteSpace($item.InstanceName)) {
+        [pscustomobject]@{
+            instance_name = [string]$item.InstanceName
+            enabled       = [bool]$item.Enable
+        }
+    }
+}
+if ($rows) { ConvertTo-Json -InputObject @($rows) -Depth 3 -Compress } else { '[]' }
+"#;
+    let output = run_powershell_checked(script)?;
+    serde_json::from_str(output.stdout.trim()).map_err(|error| error.to_string())
+}
+
+fn apply_wmi_power_enable_targets(targets: &[WmiPowerEnableEntry]) -> Result<(usize, usize), String> {
+    if targets.is_empty() {
+        return Ok((0, 0));
+    }
+    let escaped_json = serde_json::to_string(targets)
+        .map_err(|error| error.to_string())?
+        .replace('\'', "''");
+    let script = format!(
+        r#"
+$targets = @((ConvertFrom-Json '{escaped_json}') | ForEach-Object {{ $_ }})
+$allItems = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop)
+$changed = 0
+$failed = 0
+foreach ($target in $targets) {{
+    $match = $allItems | Where-Object {{ $_.InstanceName -ieq $target.instance_name }} | Select-Object -First 1
+    if ($null -eq $match) {{ continue }}
+    if ([bool]$match.Enable -eq [bool]$target.enabled) {{ continue }}
+    try {{
+        $match | Set-CimInstance -Property @{{ Enable = [bool]$target.enabled }} -ErrorAction Stop
+        $changed++
+    }} catch {{
+        $failed++
+    }}
+}}
+Write-Output "$changed/$failed"
+"#
+    );
+    let output = run_powershell_checked(&script)?;
+    let trimmed = output.stdout.trim();
+    if let Some((changed_text, failed_text)) = trimmed.split_once('/') {
+        let changed = changed_text.parse::<usize>().unwrap_or(0);
+        let failed = failed_text.parse::<usize>().unwrap_or(0);
+        Ok((changed, failed))
+    } else {
+        Ok((0, 0))
+    }
+}
+
 impl UsbHubPowerMgmtTweak {
     pub fn new() -> Self {
         Self {
             meta: TweakMeta {
                 id: "power.usb_hub_pm_off",
-                name: "USB: Desativar economia de energia nos Hubs Raiz (WDF IdleInWorkingState)",
+                name: "USB: Desativar economia de energia nos Hubs e dispositivos (WDF + WMI)",
                 category: Category::Power,
                 risk: RiskLevel::Low,
                 requires_reboot: true,
                 requires_admin: true,
-                description: "Define IdleInWorkingState=0 em Enum\\USB\\ROOT_HUB*\\*\\Device Parameters\\WDF (equivalente a desmarcar 'O computador pode desligar o dispositivo para economizar energia' nos Hubs Raiz USB), evitando micro-stutters em mouses 1000–8000 Hz e DACs USB.",
+                description: "Define IdleInWorkingState=0 em todos os Hubs Raiz e Hubs/dispositivos USB nao-raiz (Enum\\USB\\*\\*\\Device Parameters\\WDF) e desativa MSPower_DeviceEnable no WMI (equivalente a desmarcar 'O computador pode desligar o dispositivo para economizar energia' no Gerenciador de Dispositivos), evitando micro-stutters em mouses 1000–8000 Hz, teclados e DACs USB.",
                 details: vec![
-                    r"Escaneia HKLM\SYSTEM\CurrentControlSet\Enum\USB\ROOT_HUB*\*\Device Parameters\WDF".into(),
-                    "Define IdleInWorkingState = 0 onde a chave já existe".into(),
+                    r"Escaneia HKLM\SYSTEM\CurrentControlSet\Enum\USB\*\*\Device Parameters\WDF (IdleInWorkingState = 0)".into(),
+                    r"WMI root\wmi MSPower_DeviceEnable -> Enable = False em dispositivos USB\*".into(),
                 ],
             },
         }
     }
 
     fn scan_targets() -> Vec<String> {
-        let mut out = Vec::new();
-        for hub_class in ["ROOT_HUB30", "ROOT_HUB20", "ROOT_HUB"] {
-            let base = format!(r"SYSTEM\CurrentControlSet\Enum\USB\{hub_class}");
-            for inst in list_subkeys(RegHive::Hklm, &base) {
-                let wdf = format!(r"{base}\{inst}\Device Parameters\WDF");
+        let mut targets = Vec::new();
+        for device_id in list_subkeys(RegHive::Hklm, r"SYSTEM\CurrentControlSet\Enum\USB") {
+            let device_base = format!(r"SYSTEM\CurrentControlSet\Enum\USB\{device_id}");
+            for instance_id in list_subkeys(RegHive::Hklm, &device_base) {
+                let wdf_subkey = format!(r"{device_base}\{instance_id}\Device Parameters\WDF");
                 if matches!(
-                    read_value(RegHive::Hklm, &wdf, "IdleInWorkingState"),
+                    read_value(RegHive::Hklm, &wdf_subkey, "IdleInWorkingState"),
                     Ok(Some(RegValue::DWord(_)))
                 ) {
-                    out.push(wdf);
+                    targets.push(wdf_subkey);
                 }
             }
         }
-        out
+        targets
     }
 }
 
@@ -2741,82 +2908,181 @@ impl Tweak for UsbHubPowerMgmtTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let targets = Self::scan_targets();
-        if targets.is_empty() {
-            return TweakStatus::NotApplicable("Nenhum Hub Raiz USB com IdleInWorkingState".into());
-        }
-        let off = targets
+        let wdf_targets = Self::scan_targets();
+        let wdf_total = wdf_targets.len();
+        let wdf_disabled = wdf_targets
             .iter()
-            .filter(|sk| {
+            .filter(|subkey| {
                 matches!(
-                    read_value(RegHive::Hklm, sk, "IdleInWorkingState"),
+                    read_value(RegHive::Hklm, subkey, "IdleInWorkingState"),
                     Ok(Some(RegValue::DWord(0)))
                 )
             })
             .count();
-        if off == targets.len() {
-            TweakStatus::Applied
-        } else if off == 0 {
-            TweakStatus::NotApplied
+
+        let wmi_entries = if crate::sys::elevation::is_elevated() {
+            query_usb_wmi_power_entries().ok()
         } else {
-            TweakStatus::Partial(format!("{off}/{} hubs", targets.len()))
+            None
+        };
+
+        match wmi_entries {
+            Some(entries) => {
+                let wmi_total = entries.len();
+                let wmi_disabled = entries.iter().filter(|entry| !entry.enabled).count();
+                let combined_total = wdf_total + wmi_total;
+                let combined_disabled = wdf_disabled + wmi_disabled;
+                if combined_total == 0 {
+                    TweakStatus::NotApplicable(
+                        "Nenhum Hub ou dispositivo USB com gerenciamento de energia encontrado"
+                            .into(),
+                    )
+                } else if combined_disabled == combined_total {
+                    TweakStatus::Applied
+                } else if combined_disabled == 0 {
+                    TweakStatus::NotApplied
+                } else {
+                    TweakStatus::Partial(format!(
+                        "WDF {wdf_disabled}/{wdf_total}, WMI {wmi_disabled}/{wmi_total}"
+                    ))
+                }
+            }
+            None => {
+                if wdf_total == 0 {
+                    TweakStatus::NotApplicable(
+                        "Nenhum Hub USB com IdleInWorkingState encontrado".into(),
+                    )
+                } else if wdf_disabled == wdf_total {
+                    TweakStatus::Applied
+                } else if wdf_disabled == 0 {
+                    TweakStatus::NotApplied
+                } else {
+                    TweakStatus::Partial(format!("{wdf_disabled}/{wdf_total} hubs WDF"))
+                }
+            }
         }
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        let targets = Self::scan_targets();
-        if targets.is_empty() {
-            return Ok("Nenhum Hub Raiz USB encontrado.".into());
+        let wdf_targets = Self::scan_targets();
+        let wmi_entries = query_usb_wmi_power_entries().unwrap_or_default();
+        if wdf_targets.is_empty() && wmi_entries.is_empty() {
+            return Ok("Nenhum Hub ou dispositivo USB alvo encontrado.".into());
         }
-        let mut snap = Vec::new();
-        for sk in &targets {
-            let cur = read_value(RegHive::Hklm, sk, "IdleInWorkingState")?;
-            snap.push(RegSnapshotEntry {
+
+        let mut registry_snapshot = Vec::new();
+        for subkey in &wdf_targets {
+            let current_value = read_value(RegHive::Hklm, subkey, "IdleInWorkingState")?;
+            registry_snapshot.push(RegSnapshotEntry {
                 hive: RegHive::Hklm,
-                subkey: sk.clone(),
+                subkey: subkey.clone(),
                 name: "IdleInWorkingState".into(),
-                existed: cur.is_some(),
-                value: cur,
+                existed: current_value.is_some(),
+                value: current_value,
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
 
-        for (modified, sk) in targets.iter().enumerate() {
-            if let Err(e) = write_value_backup_restore(
+        backups.migrate_array_to_section(self.meta.id, "registry_entries")?;
+        let incoming_backup = UsbHubPowerBackup {
+            registry_entries: registry_snapshot.clone(),
+            wmi_entries: wmi_entries.clone(),
+        };
+        let backup_json = serde_json::to_value(&incoming_backup).map_err(|error| error.to_string())?;
+        let (created_backup, _) =
+            backups.save_or_merge_lists(self.meta.id, backup_json, |section, item| {
+                if section == "registry_entries" {
+                    format!(
+                        "{}|{}",
+                        item["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                        item["name"].as_str().unwrap_or("").to_ascii_lowercase()
+                    )
+                } else {
+                    item["instance_name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                }
+            })?;
+
+        for subkey in &wdf_targets {
+            if let Err(write_error) = write_value_backup_restore(
                 RegHive::Hklm,
-                sk,
+                subkey,
                 "IdleInWorkingState",
                 &RegValue::DWord(0),
             ) {
-                if created && modified == 0 {
+                for entry in &registry_snapshot {
+                    if entry.existed {
+                        if let Some(original_value) = &entry.value {
+                            let _ = write_value_backup_restore(
+                                entry.hive,
+                                &entry.subkey,
+                                &entry.name,
+                                original_value,
+                            );
+                        }
+                    }
+                }
+                if created_backup {
                     let _ = backups.remove(self.meta.id);
                 }
-                return Err(e);
+                return Err(write_error);
             }
         }
-        Ok(format!(
-            "Economia de energia desativada em {} Hub(s) Raiz USB.",
-            targets.len()
-        ))
+
+        let disable_wmi_targets: Vec<WmiPowerEnableEntry> = wmi_entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| WmiPowerEnableEntry {
+                instance_name: entry.instance_name.clone(),
+                enabled: false,
+            })
+            .collect();
+        let (wmi_changed, wmi_failed) = apply_wmi_power_enable_targets(&disable_wmi_targets)?;
+
+        if wmi_failed > 0 {
+            Ok(format!(
+                "Economia de energia USB ajustada: {} chave(s) WDF e {} dispositivo(s) WMI desativados ({} recusado(s) pelo driver).",
+                wdf_targets.len(),
+                wmi_changed,
+                wmi_failed
+            ))
+        } else {
+            Ok(format!(
+                "Economia de energia USB desativada: {} chave(s) WDF e {} dispositivo(s) WMI.",
+                wdf_targets.len(),
+                wmi_changed
+            ))
+        }
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
-        let Some(rec) = backups.load(self.meta.id)? else {
+        let Some(record) = backups.load(self.meta.id)? else {
             return Err("Nenhum backup de Hubs USB encontrado.".into());
         };
-        let snap: Vec<RegSnapshotEntry> =
-            serde_json::from_value(rec.data).map_err(|e| e.to_string())?;
-        for e in &snap {
-            if e.existed {
-                if let Some(v) = &e.value {
-                    write_value_backup_restore(e.hive, &e.subkey, &e.name, v)?;
+        let backup = parse_usb_hub_power_backup(record.data)?;
+        for entry in &backup.registry_entries {
+            if entry.existed {
+                if let Some(original_value) = &entry.value {
+                    write_value_backup_restore(
+                        entry.hive,
+                        &entry.subkey,
+                        &entry.name,
+                        original_value,
+                    )?;
                 }
             }
         }
+        if !backup.wmi_entries.is_empty() {
+            let _ = apply_wmi_power_enable_targets(&backup.wmi_entries)?;
+        }
         backups.remove(self.meta.id)?;
-        Ok(format!("{} Hub(s) Raiz USB restaurado(s).", snap.len()))
+        Ok(format!(
+            "{} chave(s) WDF e {} dispositivo(s) WMI USB restaurados.",
+            backup.registry_entries.len(),
+            backup.wmi_entries.len()
+        ))
     }
 
     fn can_reset_default(&self) -> bool {
@@ -2824,18 +3090,28 @@ impl Tweak for UsbHubPowerMgmtTweak {
     }
 
     fn reset_to_default(&self) -> Result<String, String> {
-        let targets = Self::scan_targets();
-        for sk in &targets {
+        let wdf_targets = Self::scan_targets();
+        for subkey in &wdf_targets {
             write_value_backup_restore(
                 RegHive::Hklm,
-                sk,
+                subkey,
                 "IdleInWorkingState",
                 &RegValue::DWord(1),
             )?;
         }
+        let wmi_entries = query_usb_wmi_power_entries().unwrap_or_default();
+        let enable_wmi_targets: Vec<WmiPowerEnableEntry> = wmi_entries
+            .into_iter()
+            .map(|entry| WmiPowerEnableEntry {
+                instance_name: entry.instance_name,
+                enabled: true,
+            })
+            .collect();
+        let (wmi_restored, _) = apply_wmi_power_enable_targets(&enable_wmi_targets)?;
         Ok(format!(
-            "{} Hub(s) Raiz USB definidos para padrão (1).",
-            targets.len()
+            "{} chave(s) WDF e {} dispositivo(s) WMI USB definidos para padrao.",
+            wdf_targets.len(),
+            wmi_restored
         ))
     }
 }
@@ -2937,17 +3213,20 @@ impl Tweak for UsbAudioMsiModeTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, sk) in targets.iter().enumerate() {
+        for sk in &targets {
             if let Err(e) =
                 write_value_backup_restore(RegHive::Hklm, sk, "MSISupported", &RegValue::DWord(1))
             {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!("MSI Mode garantido em {} controlador(es) USB/Áudio.", targets.len()))
@@ -3057,20 +3336,23 @@ impl Tweak for AudioEnhancementsTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, k) in keys.iter().enumerate() {
+        for k in &keys {
             if let Err(e) = write_value_backup_restore(
                 RegHive::Hklm,
                 k,
                 AUDIO_DISABLE_FX_PROP,
                 &RegValue::DWord(1),
             ) {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!(
@@ -3116,16 +3398,47 @@ impl Tweak for AudioEnhancementsTweak {
     }
 }
 
+fn deserialize_null_string_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_vec_skipping_nulls<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<Option<String>> =
+        Option::<Vec<Option<String>>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .flatten()
+        .filter(|entry| !entry.trim().is_empty())
+        .collect())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct DnsBackupEntry {
     alias: String,
+    #[serde(default, deserialize_with = "deserialize_null_string_as_empty")]
     static_ns: String,
+    #[serde(default, deserialize_with = "deserialize_vec_skipping_nulls")]
     addresses: Vec<String>,
 }
 
 pub struct CloudflareDnsTweak {
     meta: TweakMeta,
 }
+
+const ACTIVE_PHYSICAL_IPV4_NICS_PS: &str = r#"
+$nics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+    $_.Status -eq 'Up' -and @(
+        Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike '169.254.*' -and $_.IPAddress -ne '127.0.0.1' }
+    ).Count -gt 0
+})
+"#;
 
 impl CloudflareDnsTweak {
     pub fn new() -> Self {
@@ -3137,9 +3450,9 @@ impl CloudflareDnsTweak {
                 risk: RiskLevel::Low,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Configura DNS Cloudflare (1.1.1.1 / 1.0.0.1) com DoH automático nos adaptadores físicos ativos, acelerando resolução de nomes e conexões iniciais de launchers/jogos (salva o DNS anterior/DHCP para reversão).",
+                description: "Configura DNS Cloudflare (1.1.1.1 / 1.0.0.1) com DoH automático nos adaptadores físicos ativos com IPv4, acelerando resolução de nomes e conexões iniciais de launchers/jogos (ignora adaptadores sem IPv4, como Wi-Fi com WlanSvc desativado, e salva o DNS anterior/DHCP para reversão).",
                 details: vec![
-                    "Set-DnsClientServerAddress -> 1.1.1.1, 1.0.0.1 nos adaptadores físicos Up".into(),
+                    "Set-DnsClientServerAddress -> 1.1.1.1, 1.0.0.1 nos adaptadores físicos Up com IPv4 ativo".into(),
                     "Add/Set-DnsClientDohServerAddress com AutoUpgrade=$true".into(),
                 ],
             },
@@ -3153,26 +3466,28 @@ impl Tweak for CloudflareDnsTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let script = r#"
-$nics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
-if (-not $nics.Count) { Write-Output 'NA'; exit 0 }
+        let script = format!(
+            r#"
+{ACTIVE_PHYSICAL_IPV4_NICS_PS}
+if (-not $nics.Count) {{ Write-Output 'NA'; exit 0 }}
 $ok = 0
-foreach ($n in $nics) {
+foreach ($n in $nics) {{
     $dns = (Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-    if ($dns -and $dns[0] -eq '1.1.1.1') { $ok++ }
-}
+    if ($dns -and $dns[0] -eq '1.1.1.1') {{ $ok++ }}
+}}
 Write-Output "$ok/$($nics.Count)"
-"#;
-        match run_powershell_checked(script) {
+"#
+        );
+        match run_powershell_checked(&script) {
             Ok(out) => {
                 let s = out.stdout.trim();
                 if s == "NA" {
-                    TweakStatus::NotApplicable("Nenhum adaptador físico conectado (Up)".into())
+                    TweakStatus::NotApplicable("Nenhum adaptador físico conectado com IPv4 ativo".into())
                 } else if let Some((a, b)) = s.split_once('/') {
                     let ok: usize = a.parse().unwrap_or(0);
                     let total: usize = b.parse().unwrap_or(0);
                     if total == 0 {
-                        TweakStatus::NotApplicable("Nenhum adaptador físico ativo".into())
+                        TweakStatus::NotApplicable("Nenhum adaptador físico ativo com IPv4".into())
                     } else if ok == total {
                         TweakStatus::Applied
                     } else if ok == 0 {
@@ -3189,25 +3504,30 @@ Write-Output "$ok/$($nics.Count)"
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        let query = r#"
-$nics = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
-$rows = foreach ($n in $nics) {
+        let query = format!(
+            r#"
+{ACTIVE_PHYSICAL_IPV4_NICS_PS}
+$rows = foreach ($n in $nics) {{
     $guid = $n.InterfaceGuid
     $reg = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
-    $staticNs = [string](Get-ItemProperty $reg -Name NameServer -ErrorAction SilentlyContinue).NameServer
-    $addrs = @((Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
-    [pscustomobject]@{ alias = $n.Name; static_ns = $staticNs; addresses = $addrs }
-}
-if ($rows) { ConvertTo-Json -InputObject @($rows) -Depth 3 -Compress } else { '[]' }
-"#;
-        let out = run_powershell_checked(query)?;
+    $rawNs = (Get-ItemProperty $reg -Name NameServer -ErrorAction SilentlyContinue).NameServer
+    $staticNs = if ($null -ne $rawNs) {{ [string]$rawNs }} else {{ '' }}
+    $addrs = @((Get-DnsClientServerAddress -InterfaceIndex $n.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses | Where-Object {{ -not [string]::IsNullOrWhiteSpace($_) }})
+    [pscustomobject]@{{ alias = [string]$n.Name; static_ns = $staticNs; addresses = @($addrs) }}
+}}
+if ($rows) {{ ConvertTo-Json -InputObject @($rows) -Depth 3 -Compress }} else {{ '[]' }}
+"#
+        );
+        let out = run_powershell_checked(&query)?;
         let rows: Vec<DnsBackupEntry> =
             serde_json::from_str(out.stdout.trim()).map_err(|e| e.to_string())?;
         if rows.is_empty() {
-            return Ok("Nenhum adaptador físico conectado para configurar DNS.".into());
+            return Ok("Nenhum adaptador fisico conectado para configurar DNS.".into());
         }
         let json = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry["alias"].as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&rows)
             .map_err(|e| e.to_string())?
@@ -3274,6 +3594,148 @@ foreach ($r in $rows) {{
 }
 
 const NIC_CLASS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+// Microsoft KB2740020: 0x18 (24 decimal) desativa "Allow the computer to turn off this device to save power" no NDIS.
+const NIC_PNP_CAPABILITIES_DISABLE_PM_MASK: u32 = 0x18;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct NicSelectiveSuspendBackupEntry {
+    adapter_name: String,
+    selective_suspend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct NicPowerMgmtBackup {
+    #[serde(default)]
+    registry_entries: Vec<RegSnapshotEntry>,
+    #[serde(default)]
+    wmi_entries: Vec<WmiPowerEnableEntry>,
+    #[serde(default)]
+    selective_suspend_entries: Vec<NicSelectiveSuspendBackupEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct NicAllowTurnOffEntry {
+    adapter_name: String,
+    // MSFT_NetAdapterPowerManagementSettingData.AllowComputerToTurnOffDevice: 0=Unsupported, 1=Disabled, 2=Enabled
+    allow_turn_off_state: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct NicLivePowerState {
+    #[serde(default)]
+    allow_turn_off_entries: Vec<NicAllowTurnOffEntry>,
+    #[serde(default)]
+    wmi_entries: Vec<WmiPowerEnableEntry>,
+    #[serde(default)]
+    selective_suspend_entries: Vec<NicSelectiveSuspendBackupEntry>,
+}
+
+fn parse_nic_power_backup(value: serde_json::Value) -> Result<NicPowerMgmtBackup, String> {
+    if value.is_array() {
+        let registry_entries: Vec<RegSnapshotEntry> =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        return Ok(NicPowerMgmtBackup {
+            registry_entries,
+            wmi_entries: Vec::new(),
+            selective_suspend_entries: Vec::new(),
+        });
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+fn query_nic_live_power_state() -> Result<NicLivePowerState, String> {
+    let script = r#"
+$adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+    $_.Status -ne 'Not Present' -and $_.PnPDeviceID -like 'PCI\*'
+})
+$ndisPmAll = @(Get-CimInstance -Namespace root\StandardCimv2 -ClassName MSFT_NetAdapterPowerManagementSettingData -ErrorAction SilentlyContinue)
+$wmiAll = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction SilentlyContinue)
+$seenWmi = @{}
+$allowTurnOffRows = @()
+$wmiRows = @()
+$ssRows = @()
+foreach ($adapter in $adapters) {
+    $ndisMatch = $ndisPmAll | Where-Object { $_.Name -eq $adapter.Name } | Select-Object -First 1
+    if ($null -ne $ndisMatch) {
+        $allowVal = [uint32]$ndisMatch.AllowComputerToTurnOffDevice
+        if ($allowVal -eq 1 -or $allowVal -eq 2) {
+            $allowTurnOffRows += [pscustomobject]@{
+                adapter_name         = [string]$adapter.Name
+                allow_turn_off_state = $allowVal
+            }
+        }
+    }
+    $prefix = [string]$adapter.PnPDeviceID
+    if (-not [string]::IsNullOrWhiteSpace($prefix)) {
+        foreach ($item in @($wmiAll | Where-Object { $_.InstanceName -like "$prefix*" })) {
+            $key = ([string]$item.InstanceName).ToLowerInvariant()
+            if (-not $seenWmi.ContainsKey($key)) {
+                $seenWmi[$key] = $true
+                $wmiRows += [pscustomobject]@{
+                    instance_name = [string]$item.InstanceName
+                    enabled       = [bool]$item.Enable
+                }
+            }
+        }
+    }
+    $pm = Get-NetAdapterPowerManagement -Name $adapter.Name -ErrorAction SilentlyContinue
+    if ($null -ne $pm) {
+        $ssState = [string]$pm.SelectiveSuspend
+        if ($ssState -eq 'Enabled' -or $ssState -eq 'Disabled') {
+            $ssRows += [pscustomobject]@{
+                adapter_name      = [string]$adapter.Name
+                selective_suspend = $ssState
+            }
+        }
+    }
+}
+$result = [pscustomobject]@{
+    allow_turn_off_entries    = @($allowTurnOffRows)
+    wmi_entries               = @($wmiRows)
+    selective_suspend_entries = @($ssRows)
+}
+ConvertTo-Json -InputObject $result -Depth 4 -Compress
+"#;
+    let output = run_powershell_checked(script)?;
+    serde_json::from_str(output.stdout.trim()).map_err(|error| error.to_string())
+}
+
+fn apply_nic_selective_suspend(
+    entries: &[NicSelectiveSuspendBackupEntry],
+) -> Result<(usize, usize), String> {
+    if entries.is_empty() {
+        return Ok((0, 0));
+    }
+    let escaped_json = serde_json::to_string(entries)
+        .map_err(|error| error.to_string())?
+        .replace('\'', "''");
+    let script = format!(
+        r#"
+$entries = @((ConvertFrom-Json '{escaped_json}') | ForEach-Object {{ $_ }})
+$changed = 0
+$failed = 0
+foreach ($entry in $entries) {{
+    if ($entry.selective_suspend -ne 'Enabled' -and $entry.selective_suspend -ne 'Disabled') {{ continue }}
+    try {{
+        Set-NetAdapterPowerManagement -Name $entry.adapter_name -SelectiveSuspend $entry.selective_suspend -NoRestart -ErrorAction Stop | Out-Null
+        $changed++
+    }} catch {{
+        $failed++
+    }}
+}}
+Write-Output "$changed/$failed"
+"#
+    );
+    let output = run_powershell_checked(&script)?;
+    let trimmed = output.stdout.trim();
+    if let Some((changed_text, failed_text)) = trimmed.split_once('/') {
+        let changed = changed_text.parse::<usize>().unwrap_or(0);
+        let failed = failed_text.parse::<usize>().unwrap_or(0);
+        Ok((changed, failed))
+    } else {
+        Ok((0, 0))
+    }
+}
 
 pub struct NicPowerMgmtTweak {
     meta: TweakMeta,
@@ -3284,36 +3746,37 @@ impl NicPowerMgmtTweak {
         Self {
             meta: TweakMeta {
                 id: "net.nic_power_mgmt_off",
-                name: "Rede: Desativar economia de energia nos adaptadores físicos (PnPCapabilities)",
+                name: "Rede: Desativar economia de energia nos adaptadores físicos (PnPCapabilities + NDIS)",
                 category: Category::Network,
                 risk: RiskLevel::Low,
                 requires_reboot: true,
                 requires_admin: true,
-                description: "Marca o bit 0x10 em PnPCapabilities (equivalente a desmarcar 'O computador pode desligar o dispositivo para economizar energia') nas placas de rede PCI físicas (Ethernet/Wi-Fi), evitando picos de latência e micro-quedas ao sair do modo ocioso.",
+                description: "Aplica PnPCapabilities |= 0x18 (24, KB2740020) e valida AllowComputerToTurnOffDevice = Disabled via MSFT_NetAdapterPowerManagementSettingData (alem de tentativa best-effort em MSPower_DeviceEnable/SelectiveSuspend) nas placas de rede PCI físicas (Ethernet/Wi-Fi), evitando picos de latência e micro-quedas ao sair do modo ocioso.",
                 details: vec![
-                    format!(r"Escaneia HKLM\{NIC_CLASS_KEY}\00xx (ComponentId pci\*)"),
-                    "Define PnPCapabilities |= 0x10 (bit 'Allow the computer to turn off this device' OFF)".into(),
+                    format!(r"Escaneia HKLM\{NIC_CLASS_KEY}\00xx (ComponentId pci\*) -> PnPCapabilities |= 0x18 (24)"),
+                    r"Valida root\StandardCimv2 MSFT_NetAdapterPowerManagementSettingData -> AllowComputerToTurnOffDevice = Disabled".into(),
+                    "Aplica best-effort em MSPower_DeviceEnable e SelectiveSuspend (quando o driver suportar)".into(),
                 ],
             },
         }
     }
 
     fn scan_targets() -> Vec<String> {
-        let mut out = Vec::new();
-        for sub in list_subkeys(RegHive::Hklm, NIC_CLASS_KEY) {
-            if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+        let mut targets = Vec::new();
+        for subkey_name in list_subkeys(RegHive::Hklm, NIC_CLASS_KEY) {
+            if subkey_name.len() != 4 || !subkey_name.chars().all(|ch| ch.is_ascii_digit()) {
                 continue;
             }
-            let dev_key = format!(r"{NIC_CLASS_KEY}\{sub}");
-            if let Ok(Some(RegValue::String(cid))) =
-                read_value(RegHive::Hklm, &dev_key, "ComponentId")
+            let device_key = format!(r"{NIC_CLASS_KEY}\{subkey_name}");
+            if let Ok(Some(RegValue::String(component_id))) =
+                read_value(RegHive::Hklm, &device_key, "ComponentId")
             {
-                if cid.to_ascii_lowercase().starts_with("pci\\") {
-                    out.push(dev_key);
+                if component_id.to_ascii_lowercase().starts_with("pci\\") {
+                    targets.push(device_key);
                 }
             }
         }
-        out
+        targets
     }
 }
 
@@ -3323,88 +3786,212 @@ impl Tweak for NicPowerMgmtTweak {
     }
 
     fn check(&self) -> TweakStatus {
-        let targets = Self::scan_targets();
-        if targets.is_empty() {
-            return TweakStatus::NotApplicable("Nenhum adaptador de rede PCI físico encontrado".into());
-        }
-        let off = targets
+        let registry_targets = Self::scan_targets();
+        let reg_total = registry_targets.len();
+        let reg_disabled = registry_targets
             .iter()
-            .filter(|sk| {
+            .filter(|subkey| {
                 matches!(
-                    read_value(RegHive::Hklm, sk, "PnPCapabilities"),
-                    Ok(Some(RegValue::DWord(v))) if (v & 0x10) != 0
+                    read_value(RegHive::Hklm, subkey, "PnPCapabilities"),
+                    Ok(Some(RegValue::DWord(value)))
+                        if (value & NIC_PNP_CAPABILITIES_DISABLE_PM_MASK)
+                            == NIC_PNP_CAPABILITIES_DISABLE_PM_MASK
                 )
             })
             .count();
-        if off == targets.len() {
-            TweakStatus::Applied
-        } else if off == 0 {
-            TweakStatus::NotApplied
+
+        let live_state = if crate::sys::elevation::is_elevated() {
+            query_nic_live_power_state().ok()
         } else {
-            TweakStatus::Partial(format!("{off}/{} adaptadores", targets.len()))
+            None
+        };
+
+        match live_state {
+            Some(state) if !state.allow_turn_off_entries.is_empty() => {
+                let ndis_total = state.allow_turn_off_entries.len();
+                let ndis_disabled = state
+                    .allow_turn_off_entries
+                    .iter()
+                    .filter(|entry| entry.allow_turn_off_state == 1)
+                    .count();
+
+                let combined_total = reg_total + ndis_total;
+                let combined_disabled = reg_disabled + ndis_disabled;
+                if combined_total == 0 {
+                    TweakStatus::NotApplicable(
+                        "Nenhum adaptador de rede PCI físico encontrado".into(),
+                    )
+                } else if combined_disabled == combined_total {
+                    TweakStatus::Applied
+                } else if combined_disabled == 0 {
+                    TweakStatus::NotApplied
+                } else {
+                    TweakStatus::Partial(format!(
+                        "Reg {reg_disabled}/{reg_total}, NDIS {ndis_disabled}/{ndis_total}"
+                    ))
+                }
+            }
+            _ => {
+                if reg_total == 0 {
+                    TweakStatus::NotApplicable(
+                        "Nenhum adaptador de rede PCI físico encontrado".into(),
+                    )
+                } else if reg_disabled == reg_total {
+                    TweakStatus::Applied
+                } else if reg_disabled == 0 {
+                    TweakStatus::NotApplied
+                } else {
+                    TweakStatus::Partial(format!("{reg_disabled}/{reg_total} adaptadores"))
+                }
+            }
         }
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        let targets = Self::scan_targets();
-        if targets.is_empty() {
+        let registry_targets = Self::scan_targets();
+        let live_state = query_nic_live_power_state().unwrap_or_default();
+        if registry_targets.is_empty()
+            && live_state.wmi_entries.is_empty()
+            && live_state.selective_suspend_entries.is_empty()
+        {
             return Ok("Nenhum adaptador de rede PCI físico encontrado.".into());
         }
-        let mut snap = Vec::new();
-        for sk in &targets {
-            let cur = read_value(RegHive::Hklm, sk, "PnPCapabilities")?;
-            snap.push(RegSnapshotEntry {
+
+        let mut registry_snapshot = Vec::new();
+        for subkey in &registry_targets {
+            let current_value = read_value(RegHive::Hklm, subkey, "PnPCapabilities")?;
+            registry_snapshot.push(RegSnapshotEntry {
                 hive: RegHive::Hklm,
-                subkey: sk.clone(),
+                subkey: subkey.clone(),
                 name: "PnPCapabilities".into(),
-                existed: cur.is_some(),
-                value: cur,
+                existed: current_value.is_some(),
+                value: current_value,
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
 
-        for (modified, entry) in snap.iter().enumerate() {
-            let cur_val = match &entry.value {
-                Some(RegValue::DWord(v)) => *v,
+        backups.migrate_array_to_section(self.meta.id, "registry_entries")?;
+        let incoming_backup = NicPowerMgmtBackup {
+            registry_entries: registry_snapshot.clone(),
+            wmi_entries: live_state.wmi_entries.clone(),
+            selective_suspend_entries: live_state.selective_suspend_entries.clone(),
+        };
+        let backup_json = serde_json::to_value(&incoming_backup).map_err(|error| error.to_string())?;
+        let (created_backup, _) =
+            backups.save_or_merge_lists(self.meta.id, backup_json, |section, item| match section {
+                "registry_entries" => format!(
+                    "{}|{}",
+                    item["subkey"].as_str().unwrap_or("").to_ascii_lowercase(),
+                    item["name"].as_str().unwrap_or("").to_ascii_lowercase()
+                ),
+                "wmi_entries" => item["instance_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+                _ => item["adapter_name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+            })?;
+
+        for entry in &registry_snapshot {
+            let current_dword = match &entry.value {
+                Some(RegValue::DWord(value)) => *value,
                 _ => 0,
             };
-            if let Err(e) = write_value_backup_restore(
+            if let Err(write_error) = write_value_backup_restore(
                 RegHive::Hklm,
                 &entry.subkey,
                 "PnPCapabilities",
-                &RegValue::DWord(cur_val | 0x10),
+                &RegValue::DWord(current_dword | NIC_PNP_CAPABILITIES_DISABLE_PM_MASK),
             ) {
-                if created && modified == 0 {
+                for rollback_entry in &registry_snapshot {
+                    if rollback_entry.existed {
+                        if let Some(original_value) = &rollback_entry.value {
+                            let _ = write_value_backup_restore(
+                                rollback_entry.hive,
+                                &rollback_entry.subkey,
+                                &rollback_entry.name,
+                                original_value,
+                            );
+                        }
+                    } else {
+                        let _ = delete_value_backup_restore(
+                            rollback_entry.hive,
+                            &rollback_entry.subkey,
+                            &rollback_entry.name,
+                        );
+                    }
+                }
+                if created_backup {
                     let _ = backups.remove(self.meta.id);
                 }
-                return Err(e);
+                return Err(write_error);
             }
         }
+
+        let disable_wmi_targets: Vec<WmiPowerEnableEntry> = live_state
+            .wmi_entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| WmiPowerEnableEntry {
+                instance_name: entry.instance_name.clone(),
+                enabled: false,
+            })
+            .collect();
+        let (wmi_changed, _) = apply_wmi_power_enable_targets(&disable_wmi_targets)?;
+
+        let disable_ss_targets: Vec<NicSelectiveSuspendBackupEntry> = live_state
+            .selective_suspend_entries
+            .iter()
+            .filter(|entry| entry.selective_suspend.eq_ignore_ascii_case("Enabled"))
+            .map(|entry| NicSelectiveSuspendBackupEntry {
+                adapter_name: entry.adapter_name.clone(),
+                selective_suspend: "Disabled".into(),
+            })
+            .collect();
+        let (ss_changed, _) = apply_nic_selective_suspend(&disable_ss_targets)?;
+
         Ok(format!(
-            "Economia de energia desativada em {} adaptador(es) de rede PCI.",
-            targets.len()
+            "Economia de energia de rede desativada: {} registro(s) (0x18), {} WMI e {} SelectiveSuspend.",
+            registry_targets.len(),
+            wmi_changed,
+            ss_changed
         ))
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
-        let Some(rec) = backups.load(self.meta.id)? else {
+        let Some(record) = backups.load(self.meta.id)? else {
             return Err("Nenhum backup de economia de energia de rede encontrado.".into());
         };
-        let snap: Vec<RegSnapshotEntry> =
-            serde_json::from_value(rec.data).map_err(|e| e.to_string())?;
-        for e in &snap {
-            if e.existed {
-                if let Some(v) = &e.value {
-                    write_value_backup_restore(e.hive, &e.subkey, &e.name, v)?;
+        let backup = parse_nic_power_backup(record.data)?;
+        for entry in &backup.registry_entries {
+            if entry.existed {
+                if let Some(original_value) = &entry.value {
+                    write_value_backup_restore(
+                        entry.hive,
+                        &entry.subkey,
+                        &entry.name,
+                        original_value,
+                    )?;
                 }
             } else {
-                delete_value_backup_restore(e.hive, &e.subkey, &e.name)?;
+                delete_value_backup_restore(entry.hive, &entry.subkey, &entry.name)?;
             }
         }
+        if !backup.wmi_entries.is_empty() {
+            let _ = apply_wmi_power_enable_targets(&backup.wmi_entries)?;
+        }
+        if !backup.selective_suspend_entries.is_empty() {
+            let _ = apply_nic_selective_suspend(&backup.selective_suspend_entries)?;
+        }
         backups.remove(self.meta.id)?;
-        Ok(format!("Gerenciamento de energia de rede restaurado em {} item(ns).", snap.len()))
+        Ok(format!(
+            "Gerenciamento de energia de rede restaurado: {} registro(s), {} WMI e {} SelectiveSuspend.",
+            backup.registry_entries.len(),
+            backup.wmi_entries.len(),
+            backup.selective_suspend_entries.len()
+        ))
     }
 
     fn can_reset_default(&self) -> bool {
@@ -3412,20 +3999,43 @@ impl Tweak for NicPowerMgmtTweak {
     }
 
     fn reset_to_default(&self) -> Result<String, String> {
-        let targets = Self::scan_targets();
-        for sk in &targets {
-            if let Ok(Some(RegValue::DWord(v))) = read_value(RegHive::Hklm, sk, "PnPCapabilities") {
+        let registry_targets = Self::scan_targets();
+        for subkey in &registry_targets {
+            if let Ok(Some(RegValue::DWord(value))) =
+                read_value(RegHive::Hklm, subkey, "PnPCapabilities")
+            {
                 write_value_backup_restore(
                     RegHive::Hklm,
-                    sk,
+                    subkey,
                     "PnPCapabilities",
-                    &RegValue::DWord(v & !0x10),
+                    &RegValue::DWord(value & !NIC_PNP_CAPABILITIES_DISABLE_PM_MASK),
                 )?;
             }
         }
+        let live_state = query_nic_live_power_state().unwrap_or_default();
+        let enable_wmi_targets: Vec<WmiPowerEnableEntry> = live_state
+            .wmi_entries
+            .into_iter()
+            .map(|entry| WmiPowerEnableEntry {
+                instance_name: entry.instance_name,
+                enabled: true,
+            })
+            .collect();
+        let (wmi_restored, _) = apply_wmi_power_enable_targets(&enable_wmi_targets)?;
+        let enable_ss_targets: Vec<NicSelectiveSuspendBackupEntry> = live_state
+            .selective_suspend_entries
+            .into_iter()
+            .map(|entry| NicSelectiveSuspendBackupEntry {
+                adapter_name: entry.adapter_name,
+                selective_suspend: "Enabled".into(),
+            })
+            .collect();
+        let (ss_restored, _) = apply_nic_selective_suspend(&enable_ss_targets)?;
         Ok(format!(
-            "PnPCapabilities restaurado ao padrão em {} adaptador(es).",
-            targets.len()
+            "Gerenciamento de energia de rede restaurado ao padrao: {} registro(s), {} WMI e {} SelectiveSuspend.",
+            registry_targets.len(),
+            wmi_restored,
+            ss_restored
         ))
     }
 }
@@ -3694,7 +4304,9 @@ if ($toAdd.Count) {{ ConvertTo-Json -InputObject @($toAdd) -Compress }} else {{ 
             return Ok("Todas as pastas de jogos/shaders já estão excluídas (ou Defender inativo).".into());
         }
         let json = serde_json::to_value(&to_add).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, _) = backups.save_or_merge_array(self.meta.id, json, |entry| {
+            entry.as_str().unwrap_or("").to_ascii_lowercase()
+        })?;
 
         let escaped = serde_json::to_string(&to_add)
             .map_err(|e| e.to_string())?
@@ -3856,17 +4468,20 @@ impl Tweak for UsbD3SuspendTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, (sk, name, val)) in targets.iter().enumerate() {
+        for (sk, name, val) in &targets {
             if let Err(e) =
                 write_value_backup_restore(RegHive::Hklm, sk, name, &Self::zero_for(val))
             {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!(
@@ -3991,15 +4606,18 @@ impl Tweak for AmdUlpsOffTweak {
                 use_backup_restore: false,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, k) in keys.iter().enumerate() {
+        for k in &keys {
             if let Err(e) = write_value(RegHive::Hklm, k, "EnableUlps", &RegValue::DWord(0)) {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!(
@@ -4244,17 +4862,20 @@ impl Tweak for NvmeStorageMsiTweak {
                 use_backup_restore: true,
             });
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        for (modified, sk) in targets.iter().enumerate() {
+        for sk in &targets {
             if let Err(e) =
                 write_value_backup_restore(RegHive::Hklm, sk, "MSISupported", &RegValue::DWord(1))
             {
-                if created && modified == 0 {
-                    let _ = backups.remove(self.meta.id);
-                }
-                return Err(e);
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created,
+                    &rollback_data,
+                    backups,
+                    e,
+                ));
             }
         }
         Ok(format!("MSI Mode garantido em {} controlador(es) NVMe/AHCI.", targets.len()))
@@ -4489,19 +5110,20 @@ impl Tweak for HdAudioIdleOffTweak {
                 });
             }
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        let mut modified = 0usize;
         for sk in &targets {
             for (name, bytes) in &desired {
                 if let Err(e) = write_value(RegHive::Hklm, sk, name, &RegValue::Binary(bytes.clone())) {
-                    if created && modified == 0 {
-                        let _ = backups.remove(self.meta.id);
-                    }
-                    return Err(e);
+                    return Err(RegistryTweak::rollback_snapshot_on_error(
+                        self.meta.id,
+                        created,
+                        &rollback_data,
+                        backups,
+                        e,
+                    ));
                 }
-                modified += 1;
             }
         }
         Ok(format!(
@@ -4833,32 +5455,41 @@ impl HypervisorOffTweak {
         Self {
             meta: TweakMeta {
                 id: "sys.hypervisor_off",
-                name: "BCD / Virtualização: Desativar inicialização do Hipervisor (hypervisorlaunchtype off)",
+                name: "BCD / Virtualizacao: Desativar Hipervisor e VSM (hypervisorlaunchtype + vsmlaunchtype off)",
                 category: Category::SystemKernel,
                 risk: RiskLevel::High,
                 requires_reboot: true,
                 requires_admin: true,
-                description: "Define bcdedit /set {current} hypervisorlaunchtype off para eliminar a camada de virtualização/VBS residual no Windows 11 24H2/25H2 (ganho real em 1% low e jogos CPU-bound). Atenção: desativa WSL2, Hyper-V, Docker Desktop e Windows Sandbox até reverter para 'auto'.",
+                description: "Define bcdedit /set {current} hypervisorlaunchtype off e vsmlaunchtype off para eliminar a camada de virtualizacao/VBS/VSM no Windows 11 24H2/25H2 (ganho real em 1% low e jogos CPU-bound). Atencao: desativa WSL2, Hyper-V, Docker Desktop e Windows Sandbox ate reverter para 'auto'.",
                 details: vec![
-                    "bcdedit /set {current} hypervisorlaunchtype off (reversível para valor original ou auto)".into(),
+                    "bcdedit /set {current} hypervisorlaunchtype off (reversivel para valor original ou auto)".into(),
+                    "bcdedit /set {current} vsmlaunchtype off (desliga Virtual Secure Mode no Win11 24H2+)".into(),
                 ],
             },
         }
     }
 
-    fn query_launch_type() -> Result<Option<String>, String> {
-        let out = crate::sys::cmd::run_hidden_checked("bcdedit.exe", &["/enum", "{current}"], &[0])?;
-        for line in out.stdout.lines() {
+    fn query_bcd_launch_types() -> Result<(Option<String>, Option<String>), String> {
+        let output =
+            crate::sys::cmd::run_hidden_checked("bcdedit.exe", &["/enum", "{current}"], &[0])?;
+        let mut hypervisor_value = None;
+        let mut vsm_value = None;
+        for line in output.stdout.lines() {
             let mut parts = line.split_whitespace();
-            let Some(key) = parts.next() else {
+            let Some(key_name) = parts.next() else {
                 continue;
             };
-            if key.eq_ignore_ascii_case("hypervisorlaunchtype") {
-                let val = parts.collect::<Vec<_>>().join(" ");
-                return Ok(if val.is_empty() { None } else { Some(val) });
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            if rest.is_empty() {
+                continue;
+            }
+            if key_name.eq_ignore_ascii_case("hypervisorlaunchtype") {
+                hypervisor_value = Some(rest);
+            } else if key_name.eq_ignore_ascii_case("vsmlaunchtype") {
+                vsm_value = Some(rest);
             }
         }
-        Ok(None)
+        Ok((hypervisor_value, vsm_value))
     }
 }
 
@@ -4871,23 +5502,49 @@ impl Tweak for HypervisorOffTweak {
         if !crate::sys::elevation::is_elevated() {
             return TweakStatus::NotApplicable("Requer Admin para verificar".into());
         }
-        match Self::query_launch_type() {
-            Ok(Some(v)) if v.eq_ignore_ascii_case("off") => TweakStatus::Applied,
-            Ok(_) => TweakStatus::NotApplied,
-            Err(e) => TweakStatus::Error(e),
+        match Self::query_bcd_launch_types() {
+            Ok((hypervisor_value, vsm_value)) => {
+                let hypervisor_off = hypervisor_value
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("off"));
+                let vsm_off = vsm_value
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("off"));
+                match (hypervisor_off, vsm_off) {
+                    (true, true) => TweakStatus::Applied,
+                    (false, false) => TweakStatus::NotApplied,
+                    (true, false) => TweakStatus::Partial("1/2 (falta vsmlaunchtype off)".into()),
+                    (false, true) => {
+                        TweakStatus::Partial("1/2 (falta hypervisorlaunchtype off)".into())
+                    }
+                }
+            }
+            Err(error) => TweakStatus::Error(error),
         }
     }
 
     fn apply(&self, backups: &BackupStore) -> Result<String, String> {
-        let prev = Self::query_launch_type()?;
-        if prev.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("off")) {
-            return Ok("Hipervisor já está desativado (hypervisorlaunchtype off).".into());
+        let (previous_hypervisor, previous_vsm) = Self::query_bcd_launch_types()?;
+        let hypervisor_already_off = previous_hypervisor
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("off"));
+        let vsm_already_off = previous_vsm
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("off"));
+        if hypervisor_already_off && vsm_already_off {
+            return Ok(
+                "Hipervisor e VSM ja estao desativados (hypervisorlaunchtype off + vsmlaunchtype off)."
+                    .into(),
+            );
         }
         let created = backups.save_if_absent(
             self.meta.id,
-            serde_json::json!({ "previous": prev }),
+            serde_json::json!({
+                "previous": previous_hypervisor,
+                "previous_vsm": previous_vsm,
+            }),
         )?;
-        if let Err(e) = crate::sys::cmd::run_hidden_checked(
+        if let Err(error) = crate::sys::cmd::run_hidden_checked(
             "bcdedit.exe",
             &["/set", "{current}", "hypervisorlaunchtype", "off"],
             &[0],
@@ -4895,9 +5552,34 @@ impl Tweak for HypervisorOffTweak {
             if created {
                 let _ = backups.remove(self.meta.id);
             }
-            return Err(e);
+            return Err(error);
         }
-        Ok("hypervisorlaunchtype definido para off (reinicie para aplicar).".into())
+        if let Err(error) = crate::sys::cmd::run_hidden_checked(
+            "bcdedit.exe",
+            &["/set", "{current}", "vsmlaunchtype", "off"],
+            &[0],
+        ) {
+            if !hypervisor_already_off {
+                if let Some(previous) = previous_hypervisor.as_deref() {
+                    let _ = crate::sys::cmd::run_hidden_checked(
+                        "bcdedit.exe",
+                        &["/set", "{current}", "hypervisorlaunchtype", previous],
+                        &[0],
+                    );
+                } else {
+                    let _ = crate::sys::cmd::run_hidden_checked(
+                        "bcdedit.exe",
+                        &["/deletevalue", "{current}", "hypervisorlaunchtype"],
+                        &[0],
+                    );
+                }
+            }
+            if created {
+                let _ = backups.remove(self.meta.id);
+            }
+            return Err(error);
+        }
+        Ok("hypervisorlaunchtype off e vsmlaunchtype off definidos (reinicie para aplicar).".into())
     }
 
     fn revert(&self, backups: &BackupStore) -> Result<String, String> {
@@ -4917,8 +5599,21 @@ impl Tweak for HypervisorOffTweak {
                 &[0],
             )?;
         }
+        if let Some(previous_vsm) = rec.data["previous_vsm"].as_str().filter(|s| !s.is_empty()) {
+            crate::sys::cmd::run_hidden_checked(
+                "bcdedit.exe",
+                &["/set", "{current}", "vsmlaunchtype", previous_vsm],
+                &[0],
+            )?;
+        } else {
+            let _ = crate::sys::cmd::run_hidden_checked(
+                "bcdedit.exe",
+                &["/deletevalue", "{current}", "vsmlaunchtype"],
+                &[0],
+            );
+        }
         backups.remove(self.meta.id)?;
-        Ok("hypervisorlaunchtype restaurado ao valor original.".into())
+        Ok("hypervisorlaunchtype e vsmlaunchtype restaurados ao valor original.".into())
     }
 
     fn can_reset_default(&self) -> bool {
@@ -4931,7 +5626,12 @@ impl Tweak for HypervisorOffTweak {
             &["/set", "{current}", "hypervisorlaunchtype", "auto"],
             &[0],
         )?;
-        Ok("hypervisorlaunchtype restaurado para auto (padrão do Windows).".into())
+        let _ = crate::sys::cmd::run_hidden_checked(
+            "bcdedit.exe",
+            &["/deletevalue", "{current}", "vsmlaunchtype"],
+            &[0],
+        );
+        Ok("hypervisorlaunchtype restaurado para auto e vsmlaunchtype limpo (padrao do Windows).".into())
     }
 }
 
@@ -5013,19 +5713,20 @@ impl Tweak for AmdDeepSleepAspmOffTweak {
                 });
             }
         }
-        let json = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        let created = backups.save_if_absent(self.meta.id, json)?;
+        let (created, rollback_data) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snap, backups)?;
 
-        let mut modified = 0usize;
         for k in &keys {
             for (name, val) in [("PP_SclkDeepSleepDisable", 1u32), ("EnableAspm", 0u32)] {
                 if let Err(e) = write_value(RegHive::Hklm, k, name, &RegValue::DWord(val)) {
-                    if created && modified == 0 {
-                        let _ = backups.remove(self.meta.id);
-                    }
-                    return Err(e);
+                    return Err(RegistryTweak::rollback_snapshot_on_error(
+                        self.meta.id,
+                        created,
+                        &rollback_data,
+                        backups,
+                        e,
+                    ));
                 }
-                modified += 1;
             }
         }
         Ok(format!(
@@ -5228,9 +5929,20 @@ impl Tweak for PowerOverlayBestPerfTweak {
     fn check(&self) -> TweakStatus {
         match query_actual_overlay_scheme() {
             Ok(None) => {
-                TweakStatus::NotApplicable("API Power Overlay indisponível nesta versão do Windows".into())
+                TweakStatus::NotApplicable("API Power Overlay indisponivel nesta versao do Windows".into())
             }
-            Ok(Some(g)) if g == BEST_PERF_OVERLAY_GUID => TweakStatus::Applied,
+            Ok(Some(g)) if g == BEST_PERF_OVERLAY_GUID => {
+                let balanced_active = crate::tweaks::power::PowerPlanTweak::get_active_scheme_line()
+                    .map(|(guid, _)| guid.eq_ignore_ascii_case("381b4222-f694-41f0-9685-ff5bb260df2e"))
+                    .unwrap_or(true);
+                if balanced_active {
+                    TweakStatus::Applied
+                } else {
+                    TweakStatus::Partial(
+                        "Gravado, mas inativo fora do plano Equilibrado".into(),
+                    )
+                }
+            }
             Ok(Some(_)) => TweakStatus::NotApplied,
             Err(e) => TweakStatus::Error(e),
         }
@@ -5281,6 +5993,132 @@ impl Tweak for PowerOverlayBestPerfTweak {
     }
 }
 
+const STEAM_HKCU_SUBKEY: &str = r"Software\Valve\Steam";
+const STEAM_CEF_HWACCEL_VALUES: &[&str] = &[
+    "GPUAccelWebViewsV3",
+    "GPUAccelWebViewsV2",
+    "GPUAccelWebViews",
+    "H264HWAccel",
+];
+
+pub struct SteamCefHwAccelOffTweak {
+    meta: TweakMeta,
+}
+
+impl SteamCefHwAccelOffTweak {
+    pub fn new() -> Self {
+        Self {
+            meta: TweakMeta {
+                id: "user.steam_cef_hwaccel_off",
+                name: "Steam: Desativar aceleracao de GPU no navegador interno (steamwebhelper CEF)",
+                category: Category::UserHkcu,
+                risk: RiskLevel::Low,
+                requires_reboot: false,
+                requires_admin: false,
+                description: "Grava GPUAccelWebViewsV3/V2/GPUAccelWebViews=0 e H264HWAccel=0 em HKCU\\Software\\Valve\\Steam. Evita que janelas web/chat da Steam disputem filas da GPU e planos MPO com o jogo em tela cheia. Requer reiniciar a Steam para entrar em vigor (marca N/A se a Steam nao estiver instalada).",
+                details: vec![
+                    format!(r"HKCU\{STEAM_HKCU_SUBKEY}\GPUAccelWebViewsV3 = 0"),
+                    format!(r"HKCU\{STEAM_HKCU_SUBKEY}\GPUAccelWebViewsV2 = 0"),
+                    format!(r"HKCU\{STEAM_HKCU_SUBKEY}\GPUAccelWebViews = 0"),
+                    format!(r"HKCU\{STEAM_HKCU_SUBKEY}\H264HWAccel = 0"),
+                ],
+            },
+        }
+    }
+}
+
+impl Tweak for SteamCefHwAccelOffTweak {
+    fn meta(&self) -> &TweakMeta {
+        &self.meta
+    }
+
+    fn check(&self) -> TweakStatus {
+        if !key_exists(RegHive::Hkcu, STEAM_HKCU_SUBKEY) {
+            return TweakStatus::NotApplicable("Steam nao instalada neste perfil de usuario".into());
+        }
+        let matched_count = STEAM_CEF_HWACCEL_VALUES
+            .iter()
+            .filter(|value_name| {
+                matches!(
+                    read_value(RegHive::Hkcu, STEAM_HKCU_SUBKEY, value_name),
+                    Ok(Some(RegValue::DWord(0)))
+                )
+            })
+            .count();
+        if matched_count == STEAM_CEF_HWACCEL_VALUES.len() {
+            TweakStatus::Applied
+        } else if matched_count == 0 {
+            TweakStatus::NotApplied
+        } else {
+            TweakStatus::Partial(format!(
+                "{matched_count}/{} flags Steam CEF",
+                STEAM_CEF_HWACCEL_VALUES.len()
+            ))
+        }
+    }
+
+    fn apply(&self, backups: &BackupStore) -> Result<String, String> {
+        if !key_exists(RegHive::Hkcu, STEAM_HKCU_SUBKEY) {
+            return Err("Steam nao encontrada em HKCU\\Software\\Valve\\Steam.".into());
+        }
+        let mut snapshot = Vec::with_capacity(STEAM_CEF_HWACCEL_VALUES.len());
+        for &value_name in STEAM_CEF_HWACCEL_VALUES {
+            let current_value = read_value(RegHive::Hkcu, STEAM_HKCU_SUBKEY, value_name)?;
+            snapshot.push(RegSnapshotEntry {
+                hive: RegHive::Hkcu,
+                subkey: STEAM_HKCU_SUBKEY.to_string(),
+                name: value_name.to_string(),
+                existed: current_value.is_some(),
+                value: current_value,
+                use_backup_restore: false,
+            });
+        }
+        let (created_backup, rollback_snapshot) =
+            RegistryTweak::save_or_merge_snapshot(self.meta.id, snapshot, backups)?;
+
+        for &value_name in STEAM_CEF_HWACCEL_VALUES {
+            if let Err(write_error) = write_value(
+                RegHive::Hkcu,
+                STEAM_HKCU_SUBKEY,
+                value_name,
+                &RegValue::DWord(0),
+            ) {
+                return Err(RegistryTweak::rollback_snapshot_on_error(
+                    self.meta.id,
+                    created_backup,
+                    &rollback_snapshot,
+                    backups,
+                    write_error,
+                ));
+            }
+        }
+        Ok("Aceleracao GPU do Steam CEF desativada (feche e reabra a Steam para valer).".into())
+    }
+
+    fn revert(&self, backups: &BackupStore) -> Result<String, String> {
+        RegistryTweak::revert_backup_id(self.meta.id, backups)
+    }
+
+    fn can_reset_default(&self) -> bool {
+        true
+    }
+
+    fn reset_to_default(&self) -> Result<String, String> {
+        if !key_exists(RegHive::Hkcu, STEAM_HKCU_SUBKEY) {
+            return Ok("Steam nao instalada neste perfil.".into());
+        }
+        for &value_name in STEAM_CEF_HWACCEL_VALUES {
+            write_value(
+                RegHive::Hkcu,
+                STEAM_HKCU_SUBKEY,
+                value_name,
+                &RegValue::DWord(1),
+            )?;
+        }
+        Ok("Aceleracao GPU do Steam CEF restaurada para o padrao (1).".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5316,6 +6154,76 @@ mod tests {
         assert_eq!(
             WinGuid::parse("00000000-0000-0000-0000-000000000000"),
             Some(BALANCED_OVERLAY_GUID)
+        );
+    }
+
+    #[test]
+    fn dns_backup_entry_accepts_null_static_ns_and_null_addresses() {
+        let parsed: Vec<super::DnsBackupEntry> = serde_json::from_str(
+            r#"[{"alias":"Ethernet","static_ns":null,"addresses":[null,"192.168.1.1"]},{"alias":"Wi-Fi","static_ns":"","addresses":null}]"#,
+        )
+        .expect("deserializacao DHCP DNS");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].alias, "Ethernet");
+        assert_eq!(parsed[0].static_ns, "");
+        assert_eq!(parsed[0].addresses, vec!["192.168.1.1"]);
+        assert_eq!(parsed[1].addresses, Vec::<String>::new());
+    }
+
+    #[test]
+    fn legacy_array_backups_parse_into_usb_and_nic_power_structs() {
+        let legacy_json = serde_json::json!([
+            {
+                "hive": "Hklm",
+                "subkey": "SYSTEM\\CurrentControlSet\\Enum\\USB\\ROOT_HUB30\\1\\Device Parameters\\WDF",
+                "name": "IdleInWorkingState",
+                "existed": true,
+                "value": { "DWord": 1 },
+                "use_backup_restore": true
+            }
+        ]);
+
+        let usb_backup = super::parse_usb_hub_power_backup(legacy_json.clone())
+            .expect("backup legado de hub USB");
+        assert_eq!(usb_backup.registry_entries.len(), 1);
+        assert!(usb_backup.wmi_entries.is_empty());
+
+        let nic_backup = super::parse_nic_power_backup(legacy_json)
+            .expect("backup legado de placa de rede");
+        assert_eq!(nic_backup.registry_entries.len(), 1);
+        assert!(nic_backup.wmi_entries.is_empty());
+        assert!(nic_backup.selective_suspend_entries.is_empty());
+    }
+
+    #[test]
+    fn structured_usb_and_nic_power_backups_roundtrip() {
+        let usb_json = serde_json::json!({
+            "registry_entries": [],
+            "wmi_entries": [
+                { "instance_name": "USB\\VID_1532&PID_00C1\\1_0", "enabled": true }
+            ]
+        });
+        let usb_backup = super::parse_usb_hub_power_backup(usb_json)
+            .expect("backup estruturado USB");
+        assert_eq!(usb_backup.wmi_entries.len(), 1);
+        assert!(usb_backup.wmi_entries[0].enabled);
+
+        let nic_json = serde_json::json!({
+            "registry_entries": [],
+            "wmi_entries": [
+                { "instance_name": "PCI\\VEN_8086&DEV_125C\\1_0", "enabled": true }
+            ],
+            "selective_suspend_entries": [
+                { "adapter_name": "Ethernet", "selective_suspend": "Enabled" }
+            ]
+        });
+        let nic_backup = super::parse_nic_power_backup(nic_json)
+            .expect("backup estruturado NIC");
+        assert_eq!(nic_backup.wmi_entries.len(), 1);
+        assert_eq!(nic_backup.selective_suspend_entries.len(), 1);
+        assert_eq!(
+            nic_backup.selective_suspend_entries[0].selective_suspend,
+            "Enabled"
         );
     }
 }
