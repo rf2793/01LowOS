@@ -129,7 +129,7 @@ pub fn render(app: &mut LowOsApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         .min_size(Vec2::new(ui.available_width(), 32.0)),
                     )
                     .on_hover_text(
-                        "Seleciona os ajustes de maior impacto real para jogos sem desligar Wi-Fi, impressora, SMB, UAC ou SmartScreen.",
+                        "Seleciona os ajustes de maior impacto real para jogos sem desligar impressora, SMB, UAC ou SmartScreen.",
                     )
                     .on_disabled_hover_text("Aguarde a verificação inicial terminar...")
                     .clicked()

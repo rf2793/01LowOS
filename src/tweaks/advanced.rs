@@ -252,10 +252,6 @@ const ETW_AUTOLOGGERS: &[&str] = &[
     "SpoolerLogger",
     "Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace",
     "ReFSLog",
-    "EventLog-Application",
-    "EventLog-System",
-    "Eventlog-Security",
-    "EventLog-Microsoft-Windows-CodeIntegrity-Verbose",
     "DefenderApiLogger",
     "DefenderAuditLogger",
     "NtfsLog",
@@ -265,6 +261,15 @@ const ETW_AUTOLOGGERS: &[&str] = &[
     "ScreenOnPowerStudyTraceSession",
     "CloudExperienceHostOobe",
     "SQMLogger",
+];
+
+/// EventLog Autologgers that must never be disabled so Windows Event Log stays
+/// functional for troubleshooting crashes and errors.
+pub const PROTECTED_EVENTLOG_AUTOLOGGERS: &[&str] = &[
+    "EventLog-Application",
+    "EventLog-System",
+    "Eventlog-Security",
+    "EventLog-Microsoft-Windows-CodeIntegrity-Verbose",
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -282,12 +287,12 @@ impl EtwAutologgerTweak {
         Self {
             meta: TweakMeta {
                 id: "etw.autologgers_off",
-                name: "Desativar 24 sessões de rastreamento ETW (Autologger)",
+                name: "Desativar 20 sessões de rastreamento ETW (Autologger)",
                 category: Category::EtwAutologgers,
                 risk: RiskLevel::Medium,
                 requires_reboot: true,
                 requires_admin: true,
-                description: "Define Start=0 via REG_OPTION_BACKUP_RESTORE nos Autologgers não essenciais (incluindo AutoLogger-Diagtrack-Listener, ReadyBoot, ScreenOnPowerStudyTraceSession, CloudExperienceHostOobe, SQMLogger, rede, Wi-Fi, EventLog e Defender) e envia logman stop. Preserva UBPM e Circular Kernel Context Logger.",
+                description: "Define Start=0 via REG_OPTION_BACKUP_RESTORE nos Autologgers não essenciais (incluindo AutoLogger-Diagtrack-Listener, ReadyBoot, ScreenOnPowerStudyTraceSession, CloudExperienceHostOobe, SQMLogger, rede, Wi-Fi e Defender) e envia logman stop. Preserva EventLog (Application/System/Security/CodeIntegrity), UBPM e Circular Kernel Context Logger.",
                 details: ETW_AUTOLOGGERS
                     .iter()
                     .map(|n| format!("Autologger\\{n}\\Start = 0"))
@@ -309,6 +314,34 @@ impl EtwAutologgerTweak {
 
     fn is_protected_defender_logger(name: &str) -> bool {
         Self::defender_active() && (name == "DefenderApiLogger" || name == "DefenderAuditLogger")
+    }
+
+    /// Re-enables EventLog ETW Autologgers if an older version of `etw.autologgers_off`
+    /// previously set them to `Start = 0`. Returns how many were restored.
+    pub fn restore_eventlog_autologgers_if_disabled() -> Result<usize, String> {
+        let mut restored = 0usize;
+        let mut errs = Vec::new();
+        for name in PROTECTED_EVENTLOG_AUTOLOGGERS {
+            let sk = Self::subkey(name);
+            if !key_exists(RegHive::Hklm, &sk) {
+                continue;
+            }
+            if matches!(read_value(RegHive::Hklm, &sk, "Start"), Ok(Some(RegValue::DWord(0)))) {
+                let val = RegValue::DWord(1);
+                if let Err(e) = write_value_backup_restore(RegHive::Hklm, &sk, "Start", &val)
+                    .or_else(|_| write_value(RegHive::Hklm, &sk, "Start", &val))
+                {
+                    errs.push(format!("{name}: {e}"));
+                } else {
+                    restored += 1;
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(restored)
+        } else {
+            Err(errs.join("; "))
+        }
     }
 }
 
@@ -3450,7 +3483,7 @@ impl CloudflareDnsTweak {
                 risk: RiskLevel::Low,
                 requires_reboot: false,
                 requires_admin: true,
-                description: "Configura DNS Cloudflare (1.1.1.1 / 1.0.0.1) com DoH automático nos adaptadores físicos ativos com IPv4, acelerando resolução de nomes e conexões iniciais de launchers/jogos (ignora adaptadores sem IPv4, como Wi-Fi com WlanSvc desativado, e salva o DNS anterior/DHCP para reversão).",
+                description: "Configura DNS Cloudflare (1.1.1.1 / 1.0.0.1) com DoH automático nos adaptadores físicos ativos com IPv4, acelerando resolução de nomes e conexões iniciais de launchers/jogos (ignora adaptadores sem IPv4, como interfaces desconectadas, e salva o DNS anterior/DHCP para reversão).",
                 details: vec![
                     "Set-DnsClientServerAddress -> 1.1.1.1, 1.0.0.1 nos adaptadores físicos Up com IPv4 ativo".into(),
                     "Add/Set-DnsClientDohServerAddress com AutoUpgrade=$true".into(),

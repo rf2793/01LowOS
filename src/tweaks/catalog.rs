@@ -1704,25 +1704,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
 
     list.push(Box::new(ServiceGroupTweak::new(
         TweakMeta {
-            id: "svc.wifi_wlan_off",
-            name: "Serviços de Wi-Fi: Desativar WlanSvc, Wi-Fi Direct e configuração sem fio",
-            category: Category::WindowsServices,
-            risk: RiskLevel::High,
-            requires_reboot: true,
-            requires_admin: true,
-            description: "Desativa a pilha de rede sem fio (WlanSvc, wlpasvc, wcncsvc e Wi-Fi Direct), eliminando varreduras periódicas de SSID em segundo plano. Atenção: aplique SOMENTE se usar cabo Ethernet — o Wi-Fi para de funcionar até reverter.",
-            details: vec![],
-        },
-        vec![
-            ServiceTarget::disable_default_auto("WlanSvc"),
-            ServiceTarget::disable("wlpasvc"),
-            ServiceTarget::disable("wcncsvc"),
-            ServiceTarget::disable("WFDSConMgrSvc"),
-        ],
-    )));
-
-    list.push(Box::new(ServiceGroupTweak::new(
-        TweakMeta {
             id: "svc.drivers_legacy",
             name: "Drivers de Kernel sem uso (wtd, kdnic, rdpbus, CSC/SMB, NetBIOS, LLTD/LLDP)",
             category: Category::WindowsServices,
@@ -1839,7 +1820,6 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         r"\Microsoft\Windows\Management\Provisioning\*",
         r"\Microsoft\Windows\NetTrace\GatherNetworkInfo",
         r"\Microsoft\Windows\input\*",
-        r"\Microsoft\Windows\WCM\WiFiTask",
         r"\Microsoft\Windows\PI\Sqm-Tasks",
         r"\Microsoft\Windows\PI\Secure-Boot-Update",
         r"\Microsoft\Windows\SettingSync\*",
@@ -1862,11 +1842,9 @@ pub fn build_catalog() -> Vec<Box<dyn Tweak>> {
         r"\Microsoft\Windows\PushToInstall\*",
         r"\Microsoft\Windows\RemoteAssistance\*",
         r"\Microsoft\Windows\Sustainability\*",
-        r"\Microsoft\Windows\WlanSvc\*",
         r"\Microsoft\Windows\WwanSvc\*",
         r"\Microsoft\Windows\Chkdsk\ProactiveScan",
         r"\Microsoft\Windows\PerformanceTrace\*",
-        r"\Microsoft\Windows\NlaSvc\WiFiTask",
         r"\Microsoft\Windows\UpdateOrchestrator\*",
         r"\Microsoft\Windows\WindowsUpdate\*",
         r"\Microsoft\Windows\InstallService\*",
@@ -2051,6 +2029,7 @@ pub const REMOVED_SVC_TWEAK_IDS: &[&str] = &[
     "svc.eventlog_off",
     "svc.themes_storsvc_sysmain_off",
     "svc.sens_eventsystem_off",
+    "svc.wifi_wlan_off",
 ];
 
 /// Reverts any previously applied tweaks that were removed from the catalog
@@ -2076,6 +2055,11 @@ pub fn revert_removed_tweaks_if_backed_up(
                 Err(e) => errors.push(format!("{id}: {e}")),
             }
         }
+    }
+    match EtwAutologgerTweak::restore_eventlog_autologgers_if_disabled() {
+        Ok(n) if n > 0 => reverted.push("etw.eventlog_autologgers"),
+        Ok(_) => {}
+        Err(e) => errors.push(format!("etw.eventlog_autologgers: {e}")),
     }
     (reverted, errors)
 }
@@ -2238,9 +2222,17 @@ mod tests {
                 assert!(!low.contains("overlaytestmode"), "MPO off deve ficar removido (conflito Electron/Chromium)! {}", meta.id);
                 assert!(!low.contains("rmhdcpkeyglobzero"), "HDCP off deve ficar removido! {}", meta.id);
                 assert!(!low.contains("eventlog: disabled"), "EventLog deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("eventlog-application"), "Autologger EventLog-Application deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("eventlog-system"), "Autologger EventLog-System deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("eventlog-security"), "Autologger Eventlog-Security deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("eventlog-microsoft-windows-codeintegrity-verbose"), "Autologger EventLog CodeIntegrity deve ficar mantido! {}", meta.id);
                 assert!(!low.contains("themes: disabled"), "Themes deve ficar mantido! {}", meta.id);
                 assert!(!low.contains("sens: disabled"), "SENS deve ficar mantido! {}", meta.id);
                 assert!(!low.contains("eventsystem: disabled"), "EventSystem deve ficar mantido! {}", meta.id);
+                assert!(!low.contains("wlansvc: disabled"), "WlanSvc deve ficar mantido para Wi-Fi! {}", meta.id);
+                assert!(!low.contains("wlpasvc: disabled"), "wlpasvc deve ficar mantido para Wi-Fi! {}", meta.id);
+                assert!(!low.contains("wcncsvc: disabled"), "wcncsvc deve ficar mantido para Wi-Fi! {}", meta.id);
+                assert!(!low.contains("wfdsconmgrsvc: disabled"), "WFDSConMgrSvc deve ficar mantido para Wi-Fi! {}", meta.id);
             }
         }
 
